@@ -316,6 +316,98 @@ def test_a_cut_off_answer_is_asked_for_again_with_a_fresh_signature(fake_bybit):
                                               urlsplit(path).query)
 
 
+def out_of_date(late_ms: int) -> dict:
+    """Bybit's refusal of a stamp, in Bybit's words: it got the request ``late_ms`` after its stamp."""
+    sent = ms(NOW)
+    return {"retCode": 10002, "result": {}, "retMsg": "invalid request, please check your server timestamp or "
+            f"recv_window param: req_timestamp[{sent}],server_timestamp[{sent + late_ms}],recv_window[5000]"}
+
+
+def bybit_time(ahead_ms: int) -> dict:
+    """Bybit's public time, ``ahead_ms`` ahead of this computer's clock."""
+    now = ms(NOW) + ahead_ms
+    return ok({"timeSecond": str(now // 1000), "timeNano": str(now * 1_000_000)})
+
+
+def test_a_refused_stamp_is_asked_again_by_bybits_clock(account):
+    # this computer's clock 7.6 s behind Bybit's, as the trading laptop once was after waking
+    acct, state = account
+    answers = iter([out_of_date(7_700), key_info()])
+    state["routes"]["/v5/user/query-api"] = lambda query: next(answers)
+    state["routes"]["/v5/market/time"] = bybit_time(7_600)
+    state["routes"]["/v5/position/list"] = ok({"list": [], "nextPageCursor": ""})
+    assert acct.key_info().read_only
+    assert [urlsplit(p).path for p in state["requests"]] == ["/v5/user/query-api", "/v5/market/time",
+                                                            "/v5/user/query-api"]
+    again = state["headers"][2]
+    assert again["X-BAPI-TIMESTAMP"] == str(ms(NOW) + 7_600)
+    assert again["X-BAPI-SIGN"] == sign(SECRET, ms(NOW) + 7_600, KEY, 5000, urlsplit(state["requests"][2]).query)
+    assert "X-BAPI-API-KEY" not in state["headers"][1]       # the time is public: the key is not sent for it
+    acct.positions()                                          # and later requests keep Bybit's clock
+    assert state["headers"][3]["X-BAPI-TIMESTAMP"] == str(ms(NOW) + 7_600)
+
+
+def test_refused_twice_with_the_clock_off_says_so(account):
+    acct, state = account
+    state["routes"]["/v5/user/query-api"] = out_of_date(7_700)
+    state["routes"]["/v5/market/time"] = bybit_time(7_600)
+    with pytest.raises(AccountError) as refused:
+        acct.key_info()
+    assert str(refused.value) == ("Bybit refused the request twice: it reached Bybit 7.7 s after it was stamped, "
+                                  "and Bybit allows 5. This computer's clock is 7.6 s behind Bybit's: check that "
+                                  "it keeps time (chronyc tracking). It is asked again on the next refresh.")
+
+
+def test_refused_twice_with_the_clock_right_blames_the_connection(account):
+    acct, state = account
+    state["routes"]["/v5/user/query-api"] = out_of_date(6_200)
+    state["routes"]["/v5/market/time"] = bybit_time(30)
+    with pytest.raises(AccountError, match=r"reached Bybit 6\.2 s after it was stamped.* This computer's clock "
+                                           r"agrees with Bybit's, so the connection to Bybit is slow right now"):
+        acct.key_info()
+
+
+def test_a_stamp_ahead_of_bybit_is_named(account):
+    acct, state = account
+    state["routes"]["/v5/user/query-api"] = out_of_date(-1_500)
+    state["routes"]["/v5/market/time"] = bybit_time(-1_400)
+    with pytest.raises(AccountError, match=r"stamped 1\.5 s ahead of Bybit's clock, and Bybit allows 1\. "
+                                           r"This computer's clock is 1\.4 s ahead of Bybit's"):
+        acct.key_info()
+
+
+def test_when_bybits_clock_cannot_be_read_it_still_asks_again(account):
+    acct, state = account
+    answers = iter([out_of_date(5_400), key_info()])
+    state["routes"]["/v5/user/query-api"] = lambda query: next(answers)
+    state["garbled"]["/v5/market/time"] = 2          # both tries
+    assert acct.key_info().read_only
+    assert state["headers"][-1]["X-BAPI-TIMESTAMP"] == str(ms(NOW))      # its own clock, unchanged
+    state["routes"]["/v5/user/query-api"] = out_of_date(5_400)
+    state["garbled"]["/v5/market/time"] = 2
+    acct2 = BybitAccount(Credentials(KEY, SECRET), base_url=acct.base_url, clock=lambda: NOW.timestamp())
+    with pytest.raises(AccountError, match="could not read Bybit's clock to tell whether this computer's clock "
+                                           "is off or the connection to Bybit is slow"):
+        acct2.key_info()
+
+
+def test_a_slow_reading_of_bybits_clock_is_not_trusted(fake_bybit):
+    url, state = fake_bybit
+    ticks = []
+
+    def clock():      # two seconds pass on every reading: too slow to tell where Bybit read its clock
+        ticks.append(None)
+        return NOW.timestamp() + 2 * len(ticks)
+
+    acct = BybitAccount(Credentials(KEY, SECRET), base_url=url, clock=clock)
+    state["routes"]["/v5/user/query-api"] = out_of_date(5_400)
+    state["routes"]["/v5/market/time"] = bybit_time(9_000)
+    with pytest.raises(AccountError, match="could not read Bybit's clock"):
+        acct.key_info()
+    stamps = [int(h["X-BAPI-TIMESTAMP"]) for h in state["headers"] if "X-BAPI-TIMESTAMP" in h]
+    assert stamps[1] - stamps[0] < 9_000             # not moved by the untrusted reading
+
+
 # ---------------------------------------------------------------------------
 # the /api/account endpoint
 

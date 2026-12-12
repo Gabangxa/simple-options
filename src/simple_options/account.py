@@ -34,6 +34,14 @@ from .symbols import from_millis, parse_symbol, year_fraction
 
 ENV_KEY, ENV_SECRET = "BYBIT_API_KEY", "BYBIT_API_SECRET"
 RECV_WINDOW_MS = 5000
+# Bybit refuses a signed request stamped more than RECV_WINDOW_MS behind its clock or more than a
+# second ahead of it. A clock out of step and a request held up on the way get this same answer.
+OUT_OF_DATE = 10002
+TIME_PATH = "/v5/market/time"
+# Bybit's answer to the time could have been stamped at any moment of its round trip, so a reading
+# that took longer than this cannot say whether this computer's clock is a second off
+MAX_CLOCK_TRIP_SECONDS = 1.0
+_STAMPS = re.compile(r"req_timestamp\[(\d+)\].*?server_timestamp\[(\d+)\]")
 _DAY_MS = 86_400_000
 # Bybit returns at most seven days of trade history per request, and keeps two years of it
 FILLS_WINDOW_MS = 7 * _DAY_MS
@@ -47,8 +55,6 @@ SIZE_NEUTRAL_EXEC_TYPES = frozenset({"Funding"})
 
 # Bybit's refusals of a key, in words a person can act on
 _KEY_ERRORS = {
-    10002: "Bybit refused the request because this computer's clock is out of step with Bybit's. "
-           "Sync the system clock and try again.",
     10003: "Bybit does not recognise this API key. Check BYBIT_API_KEY, and that the key was made "
            "on bybit.com rather than on testnet or demo trading.",
     10004: "Bybit rejected the request's signature. Check that BYBIT_API_SECRET belongs to this key.",
@@ -231,6 +237,50 @@ def _bybit_time(text: object) -> datetime | None:
     return None if when.year <= 1970 else when
 
 
+@dataclass(frozen=True)
+class BybitClock:
+    """Bybit's clock minus this computer's, in milliseconds, as one reading of Bybit's time found it."""
+    offset_ms: int        # the best guess: Bybit read its clock half way through the round trip
+    # The least it can be. Stamps made with it are never ahead of Bybit's clock, which Bybit allows
+    # by a second only, and at most a round trip behind it, which it allows by five.
+    stamp_offset_ms: int
+
+
+def _late_ms(body: dict) -> int | None:
+    """How long after its stamp a refused request reached Bybit, by Bybit's clock, from Bybit's message."""
+    found = _STAMPS.search(str(body.get("retMsg") or ""))
+    return int(found[2]) - int(found[1]) if found else None
+
+
+def _gap_words(offset_ms: int) -> str:
+    """Where this computer's clock is, for a Bybit clock ``offset_ms`` ahead of it: "7.6 s behind Bybit's"."""
+    return f"{abs(offset_ms) / 1000:.1f} s {'behind' if offset_ms > 0 else 'ahead of'} Bybit's"
+
+
+def _late_words(late_ms: int) -> str:
+    """What was wrong with a refused stamp, from how long after it the request reached Bybit."""
+    if late_ms >= 0:
+        allowed = RECV_WINDOW_MS / 1000
+        return f"it reached Bybit {late_ms / 1000:.1f} s after it was stamped, and Bybit allows {allowed:g}"
+    return f"it was stamped {-late_ms / 1000:.1f} s ahead of Bybit's clock, and Bybit allows 1"
+
+
+def out_of_date_message(late_ms: int | None, clock: BybitClock | None) -> str:
+    """Why Bybit refused a request twice as out of date, as far as the numbers can tell."""
+    if late_ms is None:
+        what = "Bybit refused the request twice as out of date."
+    else:
+        what = f"Bybit refused the request twice: {_late_words(late_ms)}."
+    if clock is None:
+        why = ("Simple Options could not read Bybit's clock to tell whether this computer's clock is off "
+               "or the connection to Bybit is slow.")
+    elif abs(clock.offset_ms) >= 1000:
+        why = f"This computer's clock is {_gap_words(clock.offset_ms)}: check that it keeps time (chronyc tracking)."
+    else:
+        why = "This computer's clock agrees with Bybit's, so the connection to Bybit is slow right now."
+    return f"{what} {why} It is asked again on the next refresh."
+
+
 class BybitAccount:
     name = "bybit"
 
@@ -238,6 +288,8 @@ class BybitAccount:
         self._credentials = credentials
         self.base_url = base_url
         self._clock = clock
+        # Bybit's clock minus this computer's: 0 until Bybit refuses a stamp, then as last measured
+        self._offset_ms = 0
         self._lock = threading.Lock()
         self._key_info: tuple[float, KeyInfo] | None = None
         self._positions: tuple[float, list[HeldOption]] | None = None
@@ -251,9 +303,52 @@ class BybitAccount:
         return self._credentials.fingerprint
 
     def _now_ms(self) -> int:
-        return int(self._clock() * 1000)
+        """Now by Bybit's clock, as far as it is known."""
+        return int(self._clock() * 1000) + self._offset_ms
 
     def _get(self, path: str, params: dict) -> dict:
+        body = self._signed_get(path, params)
+        if body.get("retCode") == OUT_OF_DATE:
+            # Stamp by Bybit's own clock from now on and ask once more: that answers a clock out of
+            # step, and the fresh stamp answers a request that was held up on the way.
+            late = _late_ms(body)
+            clock = self._read_bybit_clock()
+            if clock is not None:
+                self._offset_ms = clock.stamp_offset_ms
+            why = f": {_late_words(late)}" if late is not None else ""
+            compared = (f"this computer's clock is {_gap_words(clock.offset_ms)}" if clock is not None
+                        else "Bybit's clock could not be read")
+            print(f"Bybit refused {path} as out of date{why}; {compared}. Asking again.")
+            body = self._signed_get(path, params)
+            if body.get("retCode") == OUT_OF_DATE:
+                raise AccountError(out_of_date_message(_late_ms(body), clock))
+        code = body.get("retCode")
+        if code != 0:
+            if code in _KEY_ERRORS:
+                raise AccountError(_KEY_ERRORS[code])
+            raise BybitError(path, code, body.get("retMsg"))
+        return body
+
+    def _read_bybit_clock(self) -> BybitClock | None:
+        """Bybit's clock against this computer's, from Bybit's public time; None if it cannot be read well."""
+        url = f"{self.base_url}{TIME_PATH}"
+        before = self._clock()
+        try:
+            raw = get_body(lambda: urllib.request.Request(url, headers={"User-Agent": "simple-options/0.2"}),
+                           timeout=10)
+            bybit_ms = int(json.loads(raw)["result"]["timeNano"]) // 1_000_000
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"Could not read Bybit's clock: {exc}")
+            return None
+        after = self._clock()
+        if after - before > MAX_CLOCK_TRIP_SECONDS:
+            print(f"Bybit's clock took {after - before:.1f} s to read, too long to compare clocks by.")
+            return None
+        return BybitClock(offset_ms=bybit_ms - round((before + after) * 500),
+                          stamp_offset_ms=bybit_ms - round(after * 1000))
+
+    def _signed_get(self, path: str, params: dict) -> dict:
+        """Bybit's JSON answer to a signed GET, whatever its retCode."""
         query = urllib.parse.urlencode(params)
 
         def signed_request() -> urllib.request.Request:
@@ -287,11 +382,6 @@ class BybitAccount:
             raise RuntimeError(f"Bybit {path} did not answer with JSON") from exc
         if not isinstance(body, dict):
             raise RuntimeError(f"Bybit {path} did not answer with a JSON object")
-        code = body.get("retCode")
-        if code != 0:
-            if code in _KEY_ERRORS:
-                raise AccountError(_KEY_ERRORS[code])
-            raise BybitError(path, code, body.get("retMsg"))
         return body
 
     def _pages(self, path: str, params: dict) -> Iterator[dict]:
