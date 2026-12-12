@@ -17,6 +17,7 @@ const state = {
   hedge: { result: null, key: null, error: null, running: false },
   held: null,            // the Bybit position in the builder: {coin, code, expiry, entry_fees}
   account: { data: null, error: null },   // your Bybit positions, from /api/account
+  alertNote: null,                        // the last alert action's outcome, shown under the positions
   // how each option's IV responds when the what-if price moves: skew, strike or moneyness
   volRule: ["skew", "strike", "moneyness"].includes(safeGet("volRule")) ? safeGet("volRule") : "skew",
   // the trade finder: its last answer, and the request it answered (JSON), as for the hedge simulator
@@ -100,9 +101,9 @@ function svg(tag, attrs = {}) {
 
 /* ---------- api ---------- */
 
-async function api(path, body) {
+async function api(path, body, method = "POST") {
   const res = await fetch(path, body ? {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   } : undefined);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -1528,6 +1529,8 @@ function replayChart(r) {
 
 let accountTimer = null;
 let accountSeq = 0;
+// a refresh would replace an alert level while it is being typed: it waits until the box is left
+let accountRenderWaiting = false;
 
 function shortDate(date) {
   return date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
@@ -1609,6 +1612,9 @@ async function loadAccount() {
 }
 
 function renderAccount() {
+  const typing = document.activeElement?.matches?.("#book-body input[type=number]");
+  if (typing) { accountRenderWaiting = true; return; }
+  accountRenderWaiting = false;
   // a fault here stays in this section: the chain and the builder keep working
   try {
     drawAccount();
@@ -1631,6 +1637,7 @@ function drawAccount() {
     if (legs.length) out.push(accountTotals(data.totals, legs), el("div", { class: "book-scroll" }, holdingsTable(data.groups)));
     else out.push(el("p", { class: "sub" }, "No open option positions on Bybit."));
     out.push(keyLine(data));
+    if (data.alerts) out.push(alertsLine(data.alerts));
   }
   $("book-body").replaceChildren(...out);
 }
@@ -1705,9 +1712,90 @@ function groupRow(g, span) {
   const view = g.view.ok
     ? el("button", { type: "button", class: "toggle", onclick: () => viewHeld(g) }, isViewing(g) ? "Viewing" : "View in the what-if tools")
     : el("small", {}, g.view.reason);
+  const result = g.pnl_pct == null ? null
+    : el("b", { class: `group-pnl ${g.pnl >= 0 ? "pos" : "neg"}`, title: "The whole position after fees, against what you paid" },
+      pct(g.pnl_pct, 0));
   return el("tr", { class: `group${isViewing(g) ? " viewing" : ""}` },
     el("th", { scope: "rowgroup", colspan: String(span) },
-      g.coin ? el("span", { class: "coin-tag" }, g.coin) : null, " ", el("span", { class: "group-when" }, when), " ", view));
+      g.coin ? el("span", { class: "coin-tag" }, g.coin) : null, " ", el("span", { class: "group-when" }, when), " ",
+      result, " ", view, alertControls(g)));
+}
+
+/* ---------- Discord alerts ---------- */
+
+function alertControls(g) {
+  if (!g.alerts || !state.account.data?.alerts) return null;
+  if (g.pnl_pct == null) {
+    const why = g.cost != null && g.cost <= 0 ? "not for a position that took in premium" : "once every option here can be valued";
+    return el("small", { class: "alert-note" }, `Alerts: ${why}.`);
+  }
+  return el("span", { class: "alert-ctls" }, alertControl(g, "profit"), alertControl(g, "loss"));
+}
+
+function alertControl(g, kind) {
+  const a = g.alerts;
+  const profit = kind === "profit";
+  const on = el("input", {
+    type: "checkbox", checked: a[`${kind}_on`], "aria-label": `${profit ? "Profit" : "Loss"} alert on`,
+    onchange: (e) => saveLevels(g, { [`${kind}_on`]: e.target.checked }),
+  });
+  const level = el("input", {
+    type: "number", class: "alert-level", value: String(a[`${kind}_pct`]), step: "5",
+    min: profit ? "1" : "-99", max: profit ? "10000" : "-1", disabled: !a[`${kind}_on`],
+    "aria-label": `${profit ? "Profit" : "Loss"} alert level, in percent of what you paid`,
+    onchange: (e) => {
+      const v = Number(e.target.value);
+      if (e.target.value !== "" && Number.isFinite(v)) saveLevels(g, { [`${kind}_pct`]: v });
+    },
+  });
+  return el("label", { class: "alert-ctl", title: `Posts to Discord when the position is ${profit ? "up" : "down"} this much after fees` },
+    on, profit ? " Profit alert at +" : " Loss alert at ", level, "%",
+    a[`${kind}_fired`] ? el("small", {}, " sent") : null);
+}
+
+async function saveLevels(g, change) {
+  Object.assign(g.alerts, change);     // shown at once, before the server answers
+  try {
+    g.alerts = await api(`/api/alerts/${encodeURIComponent(g.key)}`, change, "PUT");
+    state.alertNote = null;
+  } catch (e) {
+    state.alertNote = { error: true, text: `Alert setting not saved: ${e.message}` };
+    loadAccount();     // back to what the server holds
+  }
+  renderAccount();
+}
+
+function alertsLine(s) {
+  const note = state.alertNote ? el("span", { class: state.alertNote.error ? "error" : "" }, " ", state.alertNote.text) : null;
+  if (!s.sending) return el("p", { class: "foot alerts-line" }, "Discord alerts are not sent: ", s.problem || "they are not set up.", note);
+  const what = !s.checking
+    ? "This copy of Simple Options does not check for alerts: the background app does."
+    : s.enabled
+      ? `Discord alerts are on: positions are checked every ${num(s.every_minutes)} minutes, after fees, against what you paid.`
+      : "Discord alerts are off.";
+  return el("p", { class: "foot alerts-line" }, what, " ",
+    el("button", { type: "button", class: "toggle", onclick: () => switchAlerts(!s.enabled) }, s.enabled ? "Turn off" : "Turn on"),
+    el("button", { type: "button", class: "toggle", onclick: sendTestAlert }, "Send a test message"), note);
+}
+
+async function switchAlerts(on) {
+  try {
+    state.account.data.alerts = await api("/api/alerts", { enabled: on }, "PUT");
+    state.alertNote = null;
+  } catch (e) {
+    state.alertNote = { error: true, text: `Not changed: ${e.message}` };
+  }
+  renderAccount();
+}
+
+async function sendTestAlert() {
+  try {
+    await api("/api/alerts/test", {});
+    state.alertNote = { error: false, text: "Sent: check the channel in Discord." };
+  } catch (e) {
+    state.alertNote = { error: true, text: `Not sent: ${e.message}` };
+  }
+  renderAccount();
 }
 
 function legRow(l, g) {
@@ -2036,4 +2124,5 @@ updateLeverLabels();
 renderGamma();
 renderPosition();
 loadCoins();
+$("book-body").addEventListener("focusout", () => { if (accountRenderWaiting) setTimeout(renderAccount, 0); });
 loadAccount();

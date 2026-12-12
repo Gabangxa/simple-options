@@ -422,6 +422,13 @@ table.grid { width: 100%; border-collapse: collapse; font-size: 0.85rem; backgro
 .holdings .muted { color: var(--muted); }
 .holdings .unpriced { color: var(--warn); }
 .holdings tr.group th { padding-top: 0.9rem; color: var(--ink); font-weight: 600; white-space: normal; }
+.group-pnl { font-weight: 650; }
+.alert-ctls { display: inline-flex; flex-wrap: wrap; gap: 0.25rem 0.9rem; margin-left: 0.75rem; }
+.alert-ctl { font-weight: 400; color: var(--muted); white-space: nowrap; }
+.alert-ctl input[type=checkbox] { vertical-align: middle; margin: 0 0.2rem 0 0; }
+.alert-level { width: 4.5rem; text-align: right; font: inherit; }
+.alert-note { margin-left: 0.75rem; font-weight: 400; }
+.alerts-line .toggle { margin-left: 0.4rem; padding: 0.1rem 0.5rem; font-size: 0.8rem; }
 .holdings tr.group .toggle { margin-left: 0.5rem; padding: 0.15rem 0.6rem; font-size: 0.8rem; font-weight: 500; }
 .holdings tr.group small { margin-left: 0.5rem; color: var(--muted); font-weight: 400; }
 .holdings tr.viewing td, .holdings tr.viewing th { background: var(--accent-soft); }

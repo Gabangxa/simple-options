@@ -94,7 +94,8 @@ Type=simple
 # The app reads your Bybit key from .env in the folder it starts in.
 WorkingDirectory=$REPO
 Environment=PYTHONUNBUFFERED=1
-ExecStart="$REPO/.venv/bin/simple-options" --no-browser --port $PORT
+# --alerts: this copy, and only this one, checks your positions for Discord alerts
+ExecStart="$REPO/.venv/bin/simple-options" --no-browser --port $PORT --alerts
 Restart=on-failure
 RestartSec=5
 

@@ -19,9 +19,11 @@ def fake_bybit():
     ``state["cut_off"]`` maps a URL path to how many of its next answers stop half way, as a
     dropped connection leaves them: the full length is announced and half the bytes sent.
     ``state["garbled"]`` does the same for answers that are not HTTP at all, as a broken proxy sends.
+    A POST, as to a Discord webhook, is kept in ``state["posted"]`` as (path, JSON body) and
+    answered with ``state["post_status"]`` and no body.
     """
     state = {"body": None, "status": 200, "requests": [], "headers": [], "routes": {}, "cut_off": {},
-             "garbled": {}}
+             "garbled": {}, "posted": [], "post_status": 204}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -53,6 +55,17 @@ def fake_bybit():
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(sent)
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                body = raw
+            state["posted"].append((urlsplit(self.path).path, body))
+            self.send_response(state["post_status"])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def log_message(self, *args):    # keep pytest output clean
             pass

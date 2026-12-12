@@ -24,6 +24,7 @@ from simple_options.account import (  # noqa: E402
     read_env_file,
     sign,
 )
+from simple_options.alerts import AlertSetup, AlertStore, DiscordWebhook  # noqa: E402
 from simple_options.app.server import create_app  # noqa: E402
 from simple_options.market import DemoSource  # noqa: E402
 from simple_options.symbols import parse_symbol, year_fraction  # noqa: E402
@@ -353,15 +354,27 @@ def demo_symbols(coin: str = "BTC"):
     return call, put
 
 
-@pytest.fixture
-def live_account(fake_bybit):
+def account_app(url: str, state: dict, alerts: AlertSetup | None = None) -> TestClient:
     """The app on demo prices, reading positions through the real client from the fake Bybit."""
-    url, state = fake_bybit
     acct = BybitAccount(Credentials(KEY, SECRET), base_url=url)
     state["routes"]["/v5/user/query-api"] = key_info(1, (datetime.now(timezone.utc) + timedelta(days=60))
                                                      .strftime("%Y-%m-%dT%H:%M:%SZ"))
     state["routes"]["/v5/execution/list"] = ok({"list": [], "nextPageCursor": ""})
-    return TestClient(create_app(demo=True, account=acct)), state
+    return TestClient(create_app(demo=True, account=acct, alerts=alerts))
+
+
+@pytest.fixture
+def live_account(fake_bybit):
+    url, state = fake_bybit
+    return account_app(url, state), state
+
+
+@pytest.fixture
+def alerting_account(fake_bybit):
+    """As live_account, with alerts posted to a webhook on the fake server."""
+    url, state = fake_bybit
+    setup = AlertSetup(AlertStore(None), DiscordWebhook(f"{url}/api/webhooks/1/abc"))
+    return account_app(url, state, setup), state
 
 
 def test_live_positions_are_grouped_by_expiry(live_account):
@@ -475,3 +488,76 @@ def test_a_demo_entry_holds_when_its_strike_leaves_the_demo_chain():
                           unrealised_pnl=0.0, created=None)
     entry = DemoAccount(DemoSource()).entry(held_off)
     assert entry is not None and entry.complete
+
+
+# ---------------------------------------------------------------------------
+# Discord alerts through the app
+
+
+def hold_cheap_call(state) -> str:
+    """A demo call held at 1 USDT, so it is far above its profit level."""
+    call, _ = demo_symbols()
+    state["routes"]["/v5/position/list"] = ok({"list": [position_row(call, avg="1")], "nextPageCursor": ""})
+    return call
+
+
+def test_each_position_carries_its_result_and_alert_levels(alerting_account):
+    client, state = alerting_account
+    call = hold_cheap_call(state)
+    data = client.get("/api/account").json()
+    g = data["groups"][0]
+    assert g["key"] == f"BTC-{call.split('-')[1]}" and g["pnl_pct"] > 100
+    assert (g["alerts"]["profit_pct"], g["alerts"]["loss_pct"]) == (100, -50)
+    assert data["alerts"]["sending"] and not data["alerts"]["checking"]
+
+
+def test_a_position_past_its_level_alerts_discord_once(alerting_account):
+    client, state = alerting_account
+    hold_cheap_call(state)
+    first = client.post("/api/alerts/check", json={}).json()
+    again = client.post("/api/alerts/check", json={}).json()
+    assert len(first["sent"]) == 1 and again["sent"] == []
+    assert [path for path, _ in state["posted"]] == ["/api/webhooks/1/abc"]
+    assert state["posted"][0][1]["content"].startswith("**Profit alert: BTC")
+    assert client.get("/api/account").json()["groups"][0]["alerts"]["profit_fired"]
+
+
+def test_alerts_switched_off_send_nothing(alerting_account):
+    client, state = alerting_account
+    hold_cheap_call(state)
+    assert client.put("/api/alerts", json={"enabled": False}).json()["enabled"] is False
+    assert client.post("/api/alerts/check", json={}).json()["sent"] == []
+    assert state["posted"] == []
+
+
+def test_alert_levels_are_set_for_one_position(alerting_account):
+    client, _ = alerting_account
+    r = client.put("/api/alerts/HYPE-25DEC26", json={"profit_pct": 60, "loss_on": False})
+    assert r.status_code == 200 and r.json()["profit_pct"] == 60 and not r.json()["loss_on"]
+    assert client.get("/api/alerts").json()["positions"]["HYPE-25DEC26"]["profit_pct"] == 60
+    refused = client.put("/api/alerts/HYPE-25DEC26", json={"loss_pct": 20})
+    assert refused.status_code == 422 and refused.json()["detail"] == "The loss level must be between -100% and 0%."
+    assert client.put("/api/alerts/not-a-position", json={"profit_pct": 60}).status_code == 422
+
+
+def test_a_test_message_reaches_the_webhook(alerting_account):
+    client, state = alerting_account
+    assert client.post("/api/alerts/test", json={}).json() == {"sent": True}
+    assert "Simple Options can post here" in state["posted"][0][1]["content"]
+
+
+def test_without_a_webhook_the_page_is_told_why():
+    setup = AlertSetup(AlertStore(None), problem="Add DISCORD_WEBHOOK_URL to .env and restart Simple Options to send alerts.")
+    client = TestClient(create_app(demo=True, alerts=setup))
+    r = client.post("/api/alerts/test", json={})
+    assert r.status_code == 409 and "DISCORD_WEBHOOK_URL" in r.json()["detail"]
+    assert client.get("/api/account").json()["alerts"]["sending"] is False
+
+
+def test_another_site_cannot_make_the_app_post_to_discord(alerting_account):
+    # a form or plain-text POST is what a page elsewhere can send without the browser asking first
+    client, state = alerting_account
+    for headers in ({"Content-Type": "text/plain"}, {"Content-Type": "application/x-www-form-urlencoded"}, {}):
+        assert client.post("/api/alerts/test", content=b"{}", headers=headers).status_code == 415
+        assert client.post("/api/alerts/check", content=b"{}", headers=headers).status_code == 415
+    assert state["posted"] == []

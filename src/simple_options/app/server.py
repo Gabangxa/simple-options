@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import traceback
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -9,7 +11,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -17,6 +20,17 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
 from ..account import AccountError, DemoAccount, HeldOption, KeyInfo
+from ..alerts import (
+    CHECK_SECONDS,
+    FIRST_CHECK_SECONDS,
+    POSITION_KEY,
+    REARM_POINTS,
+    AlertSetup,
+    AlertStore,
+    DeliveryError,
+    DiscordWebhook,
+)
+from ..alerts import check as check_positions
 from ..black76 import greeks
 from ..deribit import DemoDeribit, DeribitSource
 from ..finder import View, find_trades
@@ -75,6 +89,21 @@ class FindIn(BaseModel):
     price_at: str = Field("market", pattern="^(market|mark)$")
     include_fees: bool = True
     fee_rate_pct: float = Field(0.03, ge=0, le=1)
+
+
+class AlertsIn(BaseModel):
+    enabled: bool
+
+
+class LevelsIn(BaseModel):
+    """A position's alert levels in percent of what you paid; a field left out stays as it is.
+
+    The ranges are checked by the alert settings, which say in words what a level must be.
+    """
+    profit_on: bool | None = None
+    profit_pct: float | None = None
+    loss_on: bool | None = None
+    loss_pct: float | None = None
 
 
 class HedgeSimIn(BaseModel):
@@ -158,19 +187,21 @@ def position_from_legs(
 
 def create_app(
     demo: bool = False, account=None, account_problem: str | None = None,
-    allowed_hosts: list[str] | None = None,
+    allowed_hosts: list[str] | None = None, alerts: AlertSetup | None = None,
 ) -> FastAPI:
     """The app. ``account`` reads your Bybit positions; demo mode brings its own sample one.
 
     ``account_problem`` is why no account could be set up, such as a key without its secret,
     shown on the page in place of your positions. ``allowed_hosts`` limits the host names
-    the app answers to.
+    the app answers to. ``alerts`` is where alert settings are kept and sent; without one they
+    are kept in memory and nothing is sent.
     """
     source = DemoSource() if demo else BybitSource()
     # read only, for the market read: where traders hold options, and the implied volatility index
     deribit = DemoDeribit() if demo else DeribitSource()
     if account is None and demo:
         account = DemoAccount(source)
+    alerts = alerts or AlertSetup(AlertStore(None))
     app = FastAPI(title="Simple Options", docs_url="/api/docs", redoc_url=None)
     if allowed_hosts:
         # A web page on another site can point its own name at 127.0.0.1 and then read this
@@ -424,7 +455,7 @@ def create_app(
         if legs[0]["coin"] is None:
             # a symbol that could not be read sits alone, with the reason on its row
             return {"coin": None, "code": legs[0]["symbol"], "expiry": None, "days_to_expiry": None,
-                    "entry_fees": 0.0, "legs": legs,
+                    "entry_fees": 0.0, "legs": legs, "key": None, "cost": None, "pnl": None, "pnl_pct": None,
                     "view": {"ok": False, "reason": legs[0]["reason"]}}
         first = parse_symbol(legs[0]["symbol"])
         chain = chains.get(first.base)
@@ -441,8 +472,15 @@ def create_app(
             except ValidationError:
                 # held on Bybit, but beyond what the builder takes, such as more than 10,000 contracts
                 view = {"ok": False, "reason": "Too large for the what-if tools, which take up to 10,000 of each option."}
+        priced = all(leg["priced"] for leg in legs)
+        cost = sum(leg["paid"] for leg in legs) if priced else None
+        pnl = sum(leg["pnl"] for leg in legs) if priced else None
+        code = legs[0]["symbol"].split("-")[1]
         return {
-            "coin": first.base, "code": legs[0]["symbol"].split("-")[1],
+            "coin": first.base, "code": code, "key": f"{first.base}-{code}",
+            # the whole position after fees, against what you paid: a position that took in
+            # premium has no cost to measure a share of
+            "cost": cost, "pnl": pnl, "pnl_pct": 100 * pnl / cost if priced and cost > 0 else None,
             "expiry": first.expiry.isoformat(),
             "days_to_expiry": max((first.expiry - datetime.now(timezone.utc)).total_seconds() / 86400.0, 0.0),
             "entry_fees": sum(leg["entry_fees"] or 0.0 for leg in legs),
@@ -477,9 +515,11 @@ def create_app(
         except AccountError as exc:
             return {"connected": False, "reason": "problem", "message": str(exc)}
         out = [held_group(legs, chains, fee_rate) for _, legs in sorted(groups.items(), key=lambda kv: kv[0])]
+        for g in out:
+            g["alerts"] = asdict(alerts.store.levels(g["key"])) if g["key"] else None
         priced = [leg for legs in groups.values() for leg in legs if leg["priced"]]
         return {
-            "connected": True, "source": account.name, "key": key_out(info),
+            "connected": True, "source": account.name, "key": key_out(info), "alerts": alerts_status(),
             "as_of": datetime.now(timezone.utc).isoformat(), "fee_rate_pct": fee_rate_pct,
             "groups": out,
             "totals": {
@@ -492,6 +532,87 @@ def create_app(
                 "unpriced": sum(not leg["priced"] for legs in groups.values() for leg in legs),
             },
         }
+
+    def alerts_status() -> dict:
+        return {
+            "enabled": alerts.store.enabled(), "sending": alerts.notifier is not None,
+            "checking": alerts.checking, "problem": alerts.problem,
+            "every_minutes": CHECK_SECONDS / 60, "rearm_points": REARM_POINTS,
+        }
+
+    def run_alert_check() -> dict:
+        """One check of your positions against their alert levels, as the background app makes every few minutes."""
+        notifier = need_notifier()
+        view = held_positions(fee_rate_pct=0.03)
+        if not view.get("connected"):
+            return {"sent": [], "failed": [], "skipped": view.get("message") or "Your Bybit account is not connected."}
+        result = check_positions(view["groups"], alerts.store, notifier.send)
+        for text in result.sent:
+            print(f"Alert sent to Discord: {text.splitlines()[0].replace('**', '')}")
+        for why in result.failed:
+            print(f"Could not send an alert to Discord: {why}")
+        return {"sent": result.sent, "failed": result.failed, "skipped": None}
+
+    def json_only(request: Request) -> None:
+        # Another site's page can send this app a plain form or text POST without asking first,
+        # but not one marked as JSON: the browser checks with the app, which says no. So an action
+        # that posts to Discord takes JSON only, and a page you visit cannot fill your channel.
+        if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+            raise HTTPException(415, "Send this as JSON.")
+
+    def need_notifier() -> DiscordWebhook:
+        if alerts.notifier is None:
+            raise HTTPException(409, alerts.problem or "Discord alerts are not set up.")
+        return alerts.notifier
+
+    @app.get("/api/alerts")
+    def alert_settings():
+        return {"status": alerts_status(),
+                "positions": {key: asdict(levels) for key, levels in alerts.store.all_levels().items()}}
+
+    @app.put("/api/alerts")
+    def switch_alerts(body: AlertsIn):
+        alerts.store.set_enabled(body.enabled)
+        return alerts_status()
+
+    @app.put("/api/alerts/{key}")
+    def set_levels(body: LevelsIn, key: str = PathParam(pattern=POSITION_KEY)):
+        changes = body.model_dump(exclude_none=True)
+        if not changes:
+            raise HTTPException(422, "Nothing to change.")
+        try:
+            return asdict(alerts.store.update(key, **changes))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/alerts/test", dependencies=[Depends(json_only)])
+    def test_alert():
+        notifier = need_notifier()
+        try:
+            notifier.send("Simple Options can post here: alerts for your positions will arrive in this channel.")
+        except DeliveryError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        return {"sent": True}
+
+    @app.post("/api/alerts/check", dependencies=[Depends(json_only)])
+    def check_alerts_now():
+        return run_alert_check()
+
+    if alerts.checking and alerts.notifier is not None and account is not None:
+        stop = threading.Event()
+
+        def keep_checking() -> None:
+            stop.wait(FIRST_CHECK_SECONDS)
+            while not stop.is_set():
+                try:
+                    run_alert_check()
+                except HTTPException as exc:
+                    print(f"Alerts: could not read your positions this time: {exc.detail}")
+                except Exception:   # a fault in one check must not end the checks for good
+                    traceback.print_exc()
+                stop.wait(CHECK_SECONDS)
+
+        threading.Thread(target=keep_checking, name="alerts", daemon=True).start()
 
     @app.post("/api/find-trades")
     def find(body: FindIn):
