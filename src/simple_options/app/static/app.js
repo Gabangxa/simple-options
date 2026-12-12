@@ -1646,7 +1646,7 @@ function notConnected(data) {
     el("ol", { class: "steps" },
       el("li", {}, "On Bybit, open API management and create a system-generated key with ", el("strong", {}, "Read-only"), " permission."),
       el("li", {}, "Put it in a file named ", el("code", {}, ".env"),
-        " in the simple-options folder you cloned, which is where the app starts:",
+        " in the folder Simple Options starts from (for the desktop app and the simple-options command, the folder you cloned):",
         el("pre", {}, "BYBIT_API_KEY=your key\nBYBIT_API_SECRET=your secret")),
       el("li", {}, "Restart Simple Options. If it runs in the background as a desktop app: ",
         el("code", {}, "systemctl --user restart simple-options"))),
@@ -1808,8 +1808,9 @@ async function runFinder() {
 
 function roundPrice(x, ref) {
   // to a step of about a hundredth of the price, so a filled-in range reads like one a person would type
+  const decimals = Math.max(0, 2 - Math.floor(Math.log10(ref)));
   const step = 10 ** Math.floor(Math.log10(ref) - 2);
-  return Math.round(x / step) * step;
+  return Number((Math.round(x / step) * step).toFixed(decimals));    // 2.55, not 2.5500000000000003
 }
 
 function quickRanges(fwd) {

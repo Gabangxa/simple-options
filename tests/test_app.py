@@ -11,6 +11,7 @@ pytest.importorskip("httpx")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from simple_options import delta, price, year_fraction  # noqa: E402
+from simple_options.account import BybitAccount, Credentials  # noqa: E402
 from simple_options.app.server import create_app  # noqa: E402
 from simple_options.deribit import DeribitSource  # noqa: E402
 from simple_options.hedging import PATHS  # noqa: E402
@@ -740,3 +741,55 @@ def test_deribit_cutting_off_every_answer_leaves_bybits_open_contracts(live_clie
     d = r.json()
     assert d["positioning_problem"].startswith("Could not reach Deribit.")
     assert d["expiries"][0]["call_oi"] == 10 and d["expiries"][0]["deribit_oi"] == 0
+
+
+def test_a_garbled_answer_from_bybit_reads_as_unreachable(live_client):
+    live, state = live_client
+    state["routes"] = fake_market(FAKE_EXPIRY - timedelta(days=10.4), [100_000], [100.0] * 2)
+    state["garbled"]["/v5/market/tickers"] = 99
+    r = live.get("/api/chain/BTC")
+    assert r.status_code == 503 and "Could not reach Bybit" in r.json()["detail"]
+
+
+# ---- the coin list -------------------------------------------------------------
+
+def test_a_bybit_error_on_the_coin_list_is_explained(live_client):
+    live, state = live_client
+    state["routes"] = {"/v5/market/option-base-coins": {"retCode": 10006, "retMsg": "Too many visits!", "result": {}}}
+    r = live.get("/api/coins")
+    assert r.status_code == 502 and "10006" in r.json()["detail"]
+
+
+def test_coin_rows_bybit_sends_incomplete_are_skipped(live_client):
+    live, state = live_client
+    rows = [{"baseCoin": "BTC", "hasSymbol": True}, {"baseCoin": "ODD", "hasSymbol": "maybe"}, {"hasSymbol": True}]
+    state["routes"] = {"/v5/market/option-base-coins": {"retCode": 0, "retMsg": "OK", "result": {"list": rows}}}
+    assert live.get("/api/coins").json()["coins"] == ["BTC"]
+
+
+def test_a_cursor_bybit_repeats_ends_the_instrument_list(live_client):
+    live, state = live_client
+    state["routes"] = fake_market(FAKE_EXPIRY - timedelta(days=10.4), [100_000], [100.0] * 2)
+    state["routes"]["/v5/market/instruments-info"] = {"retCode": 0, "retMsg": "OK", "result": {
+        "list": [{"symbol": "BTC-20NOV26-100000-C-USDT", "priceFilter": {"tickSize": "5"}}], "nextPageCursor": "same"}}
+    assert live.get("/api/chain/BTC").status_code == 200
+    assert sum(urlsplit(p).path == "/v5/market/instruments-info" for p in state["requests"]) == 2
+
+
+# ---- a held option Bybit cannot value --------------------------------------------
+
+def test_a_held_option_without_implied_volatility_is_not_valued(fake_bybit, monkeypatch):
+    url, state = fake_bybit
+    monkeypatch.setattr("simple_options.app.server.BybitSource", lambda: BybitSource(base_url=url))
+    monkeypatch.setattr("simple_options.app.server.DeribitSource", lambda: DeribitSource(base_url=url))
+    as_of = FAKE_EXPIRY - timedelta(days=5)
+    ok = {"retCode": 0, "retMsg": "OK"}
+    state["routes"] = fake_market(as_of, [110_000], [100.0] * 2, iv=0)
+    state["routes"]["/v5/user/query-api"] = {**ok, "result": {"readOnly": 1, "expiredAt": "2099-01-01T00:00:00Z"}}
+    state["routes"]["/v5/execution/list"] = {**ok, "result": {"list": [], "nextPageCursor": ""}}
+    state["routes"]["/v5/position/list"] = {**ok, "result": {"nextPageCursor": "", "list": [{
+        "symbol": "BTC-20NOV26-110000-C-USDT", "side": "Buy", "size": "1", "avgPrice": "500", "markPrice": "0",
+        "unrealisedPnl": "0", "createdTime": str(millis(as_of - timedelta(days=1)))}]}}
+    client = TestClient(create_app(demo=False, account=BybitAccount(Credentials("k" * 16, "s" * 16), base_url=url)))
+    leg = client.get("/api/account").json()["groups"][0]["legs"][0]
+    assert not leg["priced"] and "no implied volatility" in leg["reason"]

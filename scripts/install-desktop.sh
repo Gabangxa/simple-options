@@ -28,8 +28,13 @@ die() { echo "$*" >&2; exit 1; }
 running() { curl -fs -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/api/status"; }
 
 # ~/.local/bin/simple-options may be something else, such as a pipx install: never replace or
-# remove it unless it is this repository's launcher.
-bin_is_ours() { [ ! -e "$BIN" ] && [ ! -L "$BIN" ] || [ "$(readlink -f "$BIN")" = "$LAUNCHER" ]; }
+# remove it unless it is this repository's launcher, or a link to the launcher of a copy of this
+# repository that has since moved (the documented way to update after a move is to run this again).
+bin_is_ours() {
+  if [ ! -e "$BIN" ] && [ ! -L "$BIN" ]; then return 0; fi
+  if [ "$(readlink -f "$BIN")" = "$LAUNCHER" ]; then return 0; fi
+  [ -L "$BIN" ] && [ ! -e "$BIN" ] && [[ "$(readlink "$BIN")" == */scripts/simple-options-launch ]]
+}
 
 uninstall() {
   systemctl --user disable --now "$NAME.service" 2>/dev/null || true

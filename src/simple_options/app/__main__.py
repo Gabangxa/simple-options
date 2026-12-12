@@ -43,16 +43,18 @@ def main() -> None:
             print(problem or "No Bybit API key found, so your positions are not shown. "
                   "Set BYBIT_API_KEY and BYBIT_API_SECRET, or put them in a .env file here.")
 
-    if account and args.host not in ("127.0.0.1", "localhost", "::1"):
+    loopback = args.host in ("127.0.0.1", "localhost", "::1")
+    if account and not loopback:
         print(f"Warning: anyone who can reach {args.host}:{args.port} can see your Bybit positions.")
 
-    url = f"http://{args.host}:{args.port}/"
+    host_in_url = f"[{args.host}]" if ":" in args.host else args.host     # an IPv6 address goes in brackets
+    url = f"http://{host_in_url}:{args.port}/"
     print(f"Simple Options running at {url} ({'demo data' if args.demo else 'live Bybit data'}). Press Ctrl+C to stop.")
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
-    loopback = args.host in ("127.0.0.1", "localhost")
+    # a page that points its own name at this machine is turned away (DNS rebinding)
     app = create_app(demo=args.demo, account=account, account_problem=problem,
-                     allowed_hosts=["127.0.0.1", "localhost"] if loopback else None)
+                     allowed_hosts=["127.0.0.1", "localhost", "[::1]"] if loopback else None)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 

@@ -18,14 +18,21 @@ def fake_bybit():
     ``state["headers"]`` keeps each request's headers, in the order of ``state["requests"]``.
     ``state["cut_off"]`` maps a URL path to how many of its next answers stop half way, as a
     dropped connection leaves them: the full length is announced and half the bytes sent.
+    ``state["garbled"]`` does the same for answers that are not HTTP at all, as a broken proxy sends.
     """
-    state = {"body": None, "status": 200, "requests": [], "headers": [], "routes": {}, "cut_off": {}}
+    state = {"body": None, "status": 200, "requests": [], "headers": [], "routes": {}, "cut_off": {},
+             "garbled": {}}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             state["requests"].append(self.path)
             state["headers"].append(self.headers)     # looked up without regard to case, as HTTP does
             parts = urlsplit(self.path)
+            if state["garbled"].get(parts.path, 0) > 0:
+                state["garbled"][parts.path] -= 1
+                self.wfile.write(b"NOT HTTP AT ALL\r\n\r\n")
+                self.close_connection = True
+                return
             body = state["routes"].get(parts.path, state["body"])
             if callable(body):
                 body = body({k: v[0] for k, v in parse_qs(parts.query).items()})

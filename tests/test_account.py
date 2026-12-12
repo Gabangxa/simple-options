@@ -17,9 +17,11 @@ from simple_options.account import (  # noqa: E402
     BybitAccount,
     Credentials,
     Fill,
+    DemoAccount,
     HeldOption,
     entry_from_fills,
     find_credentials,
+    read_env_file,
     sign,
 )
 from simple_options.app.server import create_app  # noqa: E402
@@ -61,6 +63,12 @@ def test_credentials_from_a_dotenv_file(tmp_path):
     creds = find_credentials({}, env_file)
     assert (creds.api_key, creds.api_secret) == ("abcd1234wxyz", "s3cr=t")
     assert creds.fingerprint == "abcd…wxyz"
+
+
+def test_a_comment_after_a_dotenv_value_is_not_part_of_it(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("A=abc123  # read-only key\nB='quoted # kept' # note\nC=ab#cd\nD=\"x\"\n")
+    assert read_env_file(env) == {"A": "abc123", "B": "quoted # kept", "C": "ab#cd", "D": "x"}
 
 
 def test_no_credentials_anywhere_is_none(tmp_path):
@@ -456,3 +464,14 @@ def test_positions_bybit_keeps_cutting_off_read_as_unreachable(live_account):
     state["cut_off"]["/v5/position/list"] = 99
     r = client.get("/api/account")
     assert r.status_code == 503 and "Could not reach Bybit" in r.json()["detail"]
+
+
+def test_a_demo_entry_holds_when_its_strike_leaves_the_demo_chain():
+    # near expiry the demo chain lists finer strikes, so a strike picked earlier can drop out
+    call, _ = demo_symbols()
+    strike = parse_symbol(call).strike
+    off_list = call.replace(f"-{strike:g}-", f"-{strike + 1:g}-")
+    held_off = HeldOption(symbol=off_list, side=1, size=1.0, avg_price=500.0, mark_price=500.0,
+                          unrealised_pnl=0.0, created=None)
+    entry = DemoAccount(DemoSource()).entry(held_off)
+    assert entry is not None and entry.complete

@@ -223,10 +223,7 @@ def create_app(
 
     @app.get("/api/coins")
     def coins():
-        try:
-            return {"source": source.name, "coins": source.coins()}
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise HTTPException(503, "Could not reach Bybit. Start the app with --demo to use sample data.") from exc
+        return {"source": source.name, "coins": from_source(source.coins, "Bybit did not list any option coins.")}
 
     @app.get("/api/chain/{coin}")
     def chain(coin: str):
@@ -394,15 +391,21 @@ def create_app(
         if isinstance(chain, HTTPException):
             leg["reason"] = chain.detail
             return leg
+        no_iv = "Bybit has no implied volatility for it right now, so it cannot be valued."
         try:
             expiry, quote = chain.find(held.symbol)
-            t = year_fraction(expiry.expiry, chain.as_of)
-            g = greeks(expiry.forward, option.strike, t, quote.mark_iv, option.option_type)
         except KeyError:
             leg["reason"] = "Not in Bybit's list of options right now: it may be expiring or settling."
             return leg
+        # greeks() takes a volatility of zero (and returns the payoff's), so a missing one is caught here
+        if not quote.mark_iv > 0:
+            leg["reason"] = no_iv
+            return leg
+        try:
+            g = greeks(expiry.forward, option.strike, year_fraction(expiry.expiry, chain.as_of),
+                       quote.mark_iv, option.option_type)
         except ValueError:
-            leg["reason"] = "Bybit has no implied volatility for it right now, so it cannot be valued."
+            leg["reason"] = no_iv
             return leg
         signed = held.side * held.size
         closing = FeeSchedule.bybit(option.base, option.expiry, fee_rate).trade(expiry.forward, quote.mark, held.size)

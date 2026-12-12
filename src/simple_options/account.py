@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import threading
 import time
 import urllib.error
@@ -73,7 +74,7 @@ class Credentials:
 
 
 def read_env_file(path: Path) -> dict[str, str]:
-    """KEY=VALUE lines of a .env file. Blank lines and comments are skipped, and quotes around a value dropped."""
+    """KEY=VALUE lines of a .env file. Comment lines, comments after a value and quotes around one are dropped."""
     try:
         text = path.read_text()
     except FileNotFoundError:
@@ -87,8 +88,10 @@ def read_env_file(path: Path) -> dict[str, str]:
             continue
         key, _, value = line.partition("=")
         value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
+        if value[:1] in ("'", '"') and value.find(value[0], 1) > 0:
+            value = value[1:value.find(value[0], 1)]      # a quoted value ends at its closing quote
+        else:
+            value = re.split(r"\s#", value, maxsplit=1)[0].rstrip()   # " # ..." starts a comment
         values[key.strip()] = value
     return values
 
@@ -420,7 +423,10 @@ class DemoAccount:
 
     def entry(self, held: HeldOption) -> Entry | None:
         option = parse_symbol(held.symbol)
-        expiry, _ = self._source.chain(option.base).find(held.symbol)
+        # by date, not by symbol: near expiry the demo chain lists finer strikes, and a held one can drop out
+        expiry = next((e for e in self._source.chain(option.base).expiries if e.expiry == option.expiry), None)
+        if expiry is None:
+            return None
         underlying = expiry.forward * 0.97
         fee = min(0.0003 * underlying, 0.07 * held.avg_price) * held.size
         opened = held.created or datetime.now(timezone.utc)

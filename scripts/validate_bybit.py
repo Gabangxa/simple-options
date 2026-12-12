@@ -45,16 +45,18 @@ def get(path: str, params: dict) -> dict:
 def fetch(coin: str) -> tuple[dict, list[dict]]:
     tickers = get("/v5/market/tickers", {"category": "option", "baseCoin": coin})
     instruments: list[dict] = []
-    cursor = ""
-    while True:
+    cursor, followed = "", set()
+    for _ in range(20):     # pages of 1000 options: far more than any coin needs
         params = {"category": "option", "baseCoin": coin, "limit": 1000}
         if cursor:
             params["cursor"] = cursor
         page = get("/v5/market/instruments-info", params)
         instruments.extend(page["result"]["list"])
         cursor = page["result"].get("nextPageCursor", "")
-        if not cursor:
+        # the end of the list, or a cursor already followed, which would otherwise loop forever
+        if not cursor or not page["result"]["list"] or cursor in followed:
             break
+        followed.add(cursor)
     return tickers, instruments
 
 

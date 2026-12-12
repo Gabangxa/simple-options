@@ -282,6 +282,18 @@ def parse_hourly_klines(body: dict) -> list[HourlyClose]:
 # Live source
 
 
+# instruments-info pages of 1000 options: far more pages than any coin needs
+MAX_PAGES = 20
+
+
+def _has_options(row: dict) -> bool:
+    """Whether a row of Bybit's option coin list names a coin with options listed; False for one sent incomplete."""
+    try:
+        return bool(row["baseCoin"]) and int(row.get("hasSymbol", 0)) == 1
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 class BybitError(RuntimeError):
     """Bybit answered, but with an error code instead of data."""
 
@@ -327,26 +339,29 @@ class BybitSource:
     def coins(self) -> list[str]:
         def load():
             body = self._get("/v5/market/option-base-coins", {"underlyingType": 0})
-            return [c["baseCoin"] for c in body["result"]["list"] if int(c.get("hasSymbol", 0)) == 1]
+            return [c["baseCoin"] for c in body["result"]["list"] if _has_options(c)]
         return self._cached("coins", load)
 
     def chain(self, coin: str) -> Chain:
         def load():
             tickers = self._get("/v5/market/tickers", {"category": "option", "baseCoin": coin})
             ticks: dict[str, float] = {}
-            cursor = ""
-            while True:
+            cursor, followed = "", set()
+            for _ in range(MAX_PAGES):
                 params = {"category": "option", "baseCoin": coin, "limit": 1000}
                 if cursor:
                     params["cursor"] = cursor
                 page = self._get("/v5/market/instruments-info", params)
-                for i in page["result"]["list"]:
+                rows = page["result"]["list"]
+                for i in rows:
                     tick = i.get("priceFilter", {}).get("tickSize")
                     if tick:
                         ticks[i["symbol"]] = float(tick)
                 cursor = page["result"].get("nextPageCursor", "")
-                if not cursor:
+                # the end of the list, or a cursor already followed, which would otherwise loop forever
+                if not cursor or not rows or cursor in followed:
                     break
+                followed.add(cursor)
             now = datetime.fromtimestamp(int(tickers["time"]) / 1000, tz=timezone.utc)
             return build_chain(coin, "live", tickers["result"]["list"], ticks, now)
         return self._cached(f"chain:{coin}", load)
