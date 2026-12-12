@@ -1,9 +1,20 @@
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+
+from simple_options.market import DemoSource
+
+
+@pytest.fixture(autouse=True)
+def demo_market_holds_still(monkeypatch):
+    # Each test sees one demo market. The demo moves with the clock, so a test that asks twice and
+    # compares the answers would otherwise fail whenever a price stepped a tick in between.
+    frozen = time.time()
+    monkeypatch.setattr(DemoSource, "clock", staticmethod(lambda: frozen))
 
 
 @pytest.fixture

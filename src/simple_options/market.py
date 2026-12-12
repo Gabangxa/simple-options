@@ -509,6 +509,12 @@ def demo_open_interest(
 
 class DemoSource:
     name = "demo"
+    # The one clock the demo market follows. The tests hold it still, so that two requests in
+    # one test see the same market; otherwise a price can step a tick between them.
+    clock = staticmethod(time.time)
+
+    def _now(self) -> datetime:
+        return datetime.fromtimestamp(int(self.clock()), tz=timezone.utc)
 
     def crowd(self, coin: str) -> PerpCrowd:
         """A synthetic week of funding, the long/short account ratio and open interest."""
@@ -516,7 +522,7 @@ class DemoSource:
             raise KeyError(f"No demo market for {coin}")
         spot = _DEMO_MARKETS[coin][0]
         rng = random.Random(f"{coin}-crowd")
-        now = datetime.now(timezone.utc).replace(microsecond=0)
+        now = self._now()
         settled = now.replace(hour=now.hour - now.hour % 8, minute=0, second=0)
         today = now.replace(hour=0, minute=0, second=0)
         funding = [Reading(settled - timedelta(hours=8 * n), rng.gauss(0.0001, 0.00006)) for n in range(CROWD_DAYS * 3)]
@@ -538,9 +544,9 @@ class DemoSource:
         if coin not in _DEMO_MARKETS:
             raise KeyError(f"No demo market for {coin}")
         spot, atm, skew, curve = _DEMO_MARKETS[coin]
-        now = datetime.now(timezone.utc).replace(microsecond=0)
+        now = self._now()
         # a slow, gentle drift so the screen is not frozen
-        spot *= 1 + 0.004 * math.sin(time.time() / 300.0)
+        spot *= 1 + 0.004 * math.sin(now.timestamp() / 300.0)
         rows: list[dict] = []
         for exp in _demo_expiries(now):
             years = year_fraction(exp, now)
@@ -582,7 +588,7 @@ class DemoSource:
         _check_history_count(days, "days")
         # seeded by coin alone; yesterday's close sits where the chain trades
         newest_first = _demo_walk(coin, days, DAYS_PER_YEAR, seed=coin)
-        now = datetime.now(timezone.utc).replace(microsecond=0)
+        now = self._now()
         today = now.date()
         closes = [
             DailyClose(today - timedelta(days=age), close)
@@ -596,7 +602,7 @@ class DemoSource:
         _check_history_count(hours, "hours")
         # its own seed, so the hourly moves are not the daily moves at a smaller scale
         newest_first = _demo_walk(coin, hours, DAYS_PER_YEAR * 24, seed=f"{coin}-hourly")
-        now = datetime.now(timezone.utc).replace(microsecond=0)
+        now = self._now()
         this_hour = now.replace(minute=0, second=0)
         closes = [
             HourlyClose(this_hour - timedelta(hours=age), close)
