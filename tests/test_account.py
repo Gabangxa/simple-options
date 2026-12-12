@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
@@ -561,3 +562,19 @@ def test_another_site_cannot_make_the_app_post_to_discord(alerting_account):
         assert client.post("/api/alerts/test", content=b"{}", headers=headers).status_code == 415
         assert client.post("/api/alerts/check", content=b"{}", headers=headers).status_code == 415
     assert state["posted"] == []
+
+
+def test_the_alert_timer_runs_with_the_server_only(fake_bybit, monkeypatch):
+    # building the app starts nothing; serving it starts the checks, and stopping it ends them
+    monkeypatch.setattr("simple_options.app.server.FIRST_CHECK_SECONDS", 0)
+    url, state = fake_bybit
+    hold_cheap_call(state)
+    setup = AlertSetup(AlertStore(None), DiscordWebhook(f"{url}/api/webhooks/1/abc"), checking=True)
+    client = account_app(url, state, setup)
+    assert state["posted"] == []
+    with client:
+        for _ in range(100):
+            if state["posted"]:
+                break
+            time.sleep(0.05)
+    assert len(state["posted"]) == 1 and state["posted"][0][1]["content"].startswith("**Profit alert: BTC")

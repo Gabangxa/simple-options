@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import traceback
 import urllib.error
@@ -202,7 +203,17 @@ def create_app(
     if account is None and demo:
         account = DemoAccount(source)
     alerts = alerts or AlertSetup(AlertStore(None))
-    app = FastAPI(title="Simple Options", docs_url="/api/docs", redoc_url=None)
+    @contextlib.asynccontextmanager
+    async def lifespan(_app):
+        # Checking starts with the server, not with the app object, so building one (as the
+        # tests do) never starts a timer that posts to Discord.
+        stop = threading.Event()
+        if alerts.checking and alerts.notifier is not None and account is not None:
+            threading.Thread(target=keep_checking, args=(stop,), name="alerts", daemon=True).start()
+        yield
+        stop.set()
+
+    app = FastAPI(title="Simple Options", docs_url="/api/docs", redoc_url=None, lifespan=lifespan)
     if allowed_hosts:
         # A web page on another site can point its own name at 127.0.0.1 and then read this
         # app as if it were that site (DNS rebinding). Answering only to the names the app is
@@ -598,21 +609,16 @@ def create_app(
     def check_alerts_now():
         return run_alert_check()
 
-    if alerts.checking and alerts.notifier is not None and account is not None:
-        stop = threading.Event()
-
-        def keep_checking() -> None:
-            stop.wait(FIRST_CHECK_SECONDS)
-            while not stop.is_set():
-                try:
-                    run_alert_check()
-                except HTTPException as exc:
-                    print(f"Alerts: could not read your positions this time: {exc.detail}")
-                except Exception:   # a fault in one check must not end the checks for good
-                    traceback.print_exc()
-                stop.wait(CHECK_SECONDS)
-
-        threading.Thread(target=keep_checking, name="alerts", daemon=True).start()
+    def keep_checking(stop: threading.Event) -> None:
+        stop.wait(FIRST_CHECK_SECONDS)
+        while not stop.is_set():
+            try:
+                run_alert_check()
+            except HTTPException as exc:
+                print(f"Alerts: could not read your positions this time: {exc.detail}")
+            except Exception:   # a fault in one check must not end the checks for good
+                traceback.print_exc()
+            stop.wait(CHECK_SECONDS)
 
     @app.post("/api/find-trades")
     def find(body: FindIn):

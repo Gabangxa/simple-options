@@ -13,7 +13,9 @@ dependencies = []
 
 [project.optional-dependencies]
 app = ["fastapi>=0.110", "uvicorn>=0.29"]
-dev = ["pytest>=8", "httpx>=0.27", "fastapi>=0.110", "uvicorn>=0.29"]
+# the Discord bot: discord.py keeps the live connection to Discord (heartbeats, reconnects, slash commands)
+discord = ["discord.py>=2.4"]
+dev = ["pytest>=8", "httpx>=0.27", "fastapi>=0.110", "uvicorn>=0.29", "discord.py>=2.4"]
 
 [project.urls]
 Repository = "https://github.com/Gabangxa/simple-options"
@@ -21,6 +23,7 @@ Issues = "https://github.com/Gabangxa/simple-options/issues"
 
 [project.scripts]
 simple-options = "simple_options.app.__main__:main"
+simple-options-discord = "simple_options.discord_bot:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/simple_options"]

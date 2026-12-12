@@ -210,13 +210,13 @@ def alert_message(kind: str, g: dict, level: float) -> str:
     pct, pnl, cost = g["pnl_pct"], g["pnl"], g["cost"]
     head = (f"**{'Profit' if kind == 'profit' else 'Loss'} alert: {g['coin']} {g['code']} is "
             f"{'up' if pnl >= 0 else 'down'} {abs(pct):.0f}%** ({pnl:+.2f} USDT after fees)")
-    legs = [f"{'bought' if leg['side'] == 'buy' else 'sold'} {_number(leg['size'])} × "
-            f"{_number(leg['strike'])} {'call' if leg['type'] == 'C' else 'put'}" for leg in g["legs"]]
+    legs = [f"{'bought' if leg['side'] == 'buy' else 'sold'} {fmt_number(leg['size'])} × "
+            f"{fmt_number(leg['strike'])} {'call' if leg['type'] == 'C' else 'put'}" for leg in g["legs"]]
     if len(legs) > MAX_LEGS_LISTED:
         legs = legs[:MAX_LEGS_LISTED] + [f"and {len(legs) - MAX_LEGS_LISTED} more"]
     what = ", ".join(legs)
     forward = next((leg["forward"] for leg in g["legs"] if leg.get("forward")), None)
-    where = f" {g['coin']} at {_number(forward)}," if forward else ""
+    where = f" {g['coin']} at {fmt_number(forward)}," if forward else ""
     rearm = level - REARM_POINTS if kind == "profit" else level + REARM_POINTS
     lines = [
         head,
@@ -227,7 +227,8 @@ def alert_message(kind: str, g: dict, level: float) -> str:
     return "\n".join(lines)[:MAX_MESSAGE]
 
 
-def _number(x: float) -> str:
+def fmt_number(x: float) -> str:
+    """A price or size as a person would write it: 115,000, 57.9, 0.0123."""
     if abs(x) >= 1000:
         return f"{x:,.0f}"
     if abs(x) >= 1:

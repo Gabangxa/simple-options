@@ -143,6 +143,25 @@ Bybit's option fees are included by default, using the method on Bybit's [fee he
 
 Every result (what you pay, the most you can lose and gain, break-evens, charts, the heatmap and the what-if sentence) is after fees. Untick "Include Bybit fees" to see results without them. The index price is approximated by the forward for that expiry. The hedge simulator is the exception: it charges its own fees on the perpetual trades and leaves the option fees out, as described above.
 
+## Discord alerts and the Discord bot
+
+Both are optional and only read: neither can place or change an order. Both work while the computer running Simple Options is on and awake.
+
+**Alerts.** The background app checks your positions every 5 minutes and posts to a Discord channel when one crosses its profit level (+100% of what you paid, after fees, by default) or its loss level (-50%). Each position's levels and switches are in the positions panel, next to the position. A level alerts once, and again only after the position moves 10 points back and crosses it anew. To set it up:
+
+1. In Discord, in a private server of your own, open a channel's settings: Integrations, Webhooks, New Webhook, Copy Webhook URL.
+2. Add it to `.env` as `DISCORD_WEBHOOK_URL=...`. Treat it like a password: anyone with it can post to the channel.
+3. Run `scripts/install-desktop.sh` again (or `systemctl --user restart simple-options`), then use "Send a test message" under your positions.
+
+**The bot** answers you, and only you, with replies only you can see: `/positions`, `/alerts`, `/alert set position profit loss`, and `/alert on` or `/alert off` for one position or all of them. It connects out to Discord, so nothing on your computer is opened to the internet. To set it up:
+
+1. At [discord.com/developers/applications](https://discord.com/developers/applications), create an application. On its Bot page, turn off Public Bot, then Reset Token and copy the token.
+2. Under OAuth2, URL Generator, tick the `bot` and `applications.commands` scopes and no permissions, open the link and add the bot to your private server.
+3. In Discord's settings, Advanced, turn on Developer Mode, then right-click your own name and Copy User ID.
+4. Add both to `.env` as `DISCORD_BOT_TOKEN=...` and `DISCORD_OWNER_ID=...`, and run `scripts/install-desktop.sh` again. It installs discord.py and starts the bot as a second background service, `simple-options-discord`.
+
+The first time, the slash commands can take a little while to appear in Discord.
+
 ## What is in the package
 
 | Module | Does |

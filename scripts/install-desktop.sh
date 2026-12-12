@@ -2,6 +2,9 @@
 # Install Simple Options as a desktop app for this user, on Linux with systemd:
 #
 #   - a background service, simple-options.service, that runs the app from login on 127.0.0.1:8000
+#     and checks your positions for Discord alerts once DISCORD_WEBHOOK_URL is in .env
+#   - once DISCORD_BOT_TOKEN and DISCORD_OWNER_ID are in .env, a second one, simple-options-discord,
+#     that answers you in Discord about your positions
 #   - a "Simple Options" entry in the applications menu that opens it in its own window
 #   - a `simple-options` command that does the same from any folder
 #
@@ -23,6 +26,8 @@ BIN="$HOME/.local/bin/$NAME"
 APPS="$HOME/.local/share/applications"
 DESKTOP="$APPS/$NAME.desktop"
 ICON="$HOME/.local/share/icons/hicolor/scalable/apps/$NAME.svg"
+BOT="$NAME-discord"
+BOT_UNIT="$HOME/.config/systemd/user/$BOT.service"
 
 die() { echo "$*" >&2; exit 1; }
 running() { curl -fs -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/api/status"; }
@@ -37,12 +42,12 @@ bin_is_ours() {
 }
 
 uninstall() {
-  systemctl --user disable --now "$NAME.service" 2>/dev/null || true
-  rm -f "$UNIT" "$DESKTOP" "$ICON"
+  systemctl --user disable --now "$NAME.service" "$BOT.service" 2>/dev/null || true
+  rm -f "$UNIT" "$BOT_UNIT" "$DESKTOP" "$ICON"
   if bin_is_ours; then rm -f "$BIN"; else echo "Left $BIN alone: it is not this repository's launcher."; fi
   systemctl --user daemon-reload
   update-desktop-database "$APPS" 2>/dev/null || true
-  echo "Removed the Simple Options service, menu entry, icon and command."
+  echo "Removed the Simple Options services, menu entry, icon and command."
   echo "Its window settings are in ~/.local/share/$NAME; delete that folder too if you want them gone."
 }
 
@@ -135,11 +140,48 @@ EOF
   done
   running || echo "The service has not answered yet. If it does not, see why with: journalctl --user -u $NAME -n 50"
 
+  # The Discord bot runs once its token and your user ID are in .env: until then it has nothing to connect with.
+  if grep -qs '^DISCORD_BOT_TOKEN=.' "$REPO/.env" && grep -qs '^DISCORD_OWNER_ID=[0-9]' "$REPO/.env"; then
+    if ! "$REPO/.venv/bin/python" -c "import discord" 2>/dev/null || [ ! -x "$REPO/.venv/bin/$BOT" ]; then
+      echo "Installing the Discord bot's package, discord.py..."
+      "$REPO/.venv/bin/pip" install --quiet -e "$REPO[app,discord]"
+    fi
+    cat >"$BOT_UNIT" <<EOF
+[Unit]
+Description=Simple Options Discord bot: answers its owner about positions (read-only)
+After=$NAME.service
+
+[Service]
+Type=simple
+# The bot reads its token from .env in the folder it starts in, and asks the app on port $PORT.
+WorkingDirectory=$REPO
+Environment=PYTHONUNBUFFERED=1
+ExecStart="$REPO/.venv/bin/$BOT" --app-url http://127.0.0.1:$PORT
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+EOF
+    systemctl --user daemon-reload
+    systemctl --user --quiet enable "$BOT.service"
+    systemctl --user restart "$BOT.service"
+    bot_note="  - the Discord bot runs too; its log: journalctl --user -u $BOT"
+  elif [ -e "$BOT_UNIT" ]; then
+    systemctl --user disable --now "$BOT.service" 2>/dev/null || true
+    rm -f "$BOT_UNIT"
+    systemctl --user daemon-reload
+    bot_note="  - the Discord bot is off: DISCORD_BOT_TOKEN or DISCORD_OWNER_ID is no longer in .env"
+  else
+    bot_note="  - for the Discord bot, add DISCORD_BOT_TOKEN and DISCORD_OWNER_ID to .env and run this again"
+  fi
+
   echo "Installed Simple Options:"
   echo "  - it runs in the background from login, on http://127.0.0.1:$PORT"
   echo "  - open it from the applications menu, or type: $NAME"
   echo "  - stop or restart it: systemctl --user stop $NAME, systemctl --user restart $NAME"
   echo "  - its log: journalctl --user -u $NAME"
+  echo "$bot_note"
   echo "  - remove it: $REPO/scripts/install-desktop.sh --uninstall"
 }
 
