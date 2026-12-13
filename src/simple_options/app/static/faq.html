@@ -303,9 +303,14 @@ BYBIT_API_SECRET=your secret</code></pre></li>
         <p>Your positions then appear in a panel at the top and refresh every 15 seconds.</p>
       </div>
 
+      <div class="faq-q" id="open-orders">
+        <h3>What do the open orders show?</h3>
+        <p>Your option orders on Bybit that are still waiting to fill, grouped by coin and expiry. Each shows its price, or the implied volatility it was placed at, how far that is from the option's mark now, what you would pay or receive before fees, and what it would do to what you hold if all of what is left filled: open a new position, add to yours, close some or all of it, or close it and open the rest the other way. The app only shows them: it cannot place, change or cancel an order.</p>
+      </div>
+
       <div class="faq-q" id="key-safe">
         <h3>Is my key safe?</h3>
-        <p>The app refuses any key that is allowed to trade, and calls only three read endpoints. The secret is never sent, logged or shown: each request carries a signature made from it, and the page shows only the key's first and last four characters. The app answers only to <code>127.0.0.1</code> and <code>localhost</code>, so another website cannot read your positions through your browser. <code>.env</code> is never committed to git.</p>
+        <p>The app refuses any key that is allowed to trade, and calls only four read endpoints. The secret is never sent, logged or shown: each request carries a signature made from it, and the page shows only the key's first and last four characters. The app answers only to <code>127.0.0.1</code> and <code>localhost</code>, so another website cannot read your positions through your browser. <code>.env</code> is never committed to git.</p>
       </div>
 
       <div class="faq-q" id="key-expiry">

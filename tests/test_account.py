@@ -188,6 +188,14 @@ def execution_row(symbol: str, side: str, qty: str, when: datetime, price_: str 
             "indexPrice": "100000", "underlyingPrice": underlying, "tradeIv": "0.5", "markIv": "0.5"}
 
 
+def order_row(symbol: str, side: str = "Sell", qty: str = "2", left: str = "2", price_: str = "1500",
+              place_type: str = "price", iv: str = "", reduce_only: bool = False) -> dict:
+    return {"orderId": "o1", "symbol": symbol, "side": side, "qty": qty, "leavesQty": left,
+            "cumExecQty": str(float(qty) - float(left)), "price": price_, "orderIv": iv, "placeType": place_type,
+            "orderType": "Limit", "orderStatus": "New", "timeInForce": "GTC", "reduceOnly": reduce_only,
+            "createdTime": str(ms(NOW - timedelta(hours=2)))}
+
+
 @pytest.fixture
 def account(fake_bybit):
     url, state = fake_bybit
@@ -277,6 +285,27 @@ def test_funding_rows_do_not_change_the_size(account):
     ], "nextPageCursor": ""})
     entry = acct.entry(HeldOption(SYMBOL, 1, 1.0, 1000.0, 1100.0, 0.0, NOW - timedelta(days=2)))
     assert entry.complete and entry.opened == NOW - timedelta(days=1)
+
+
+def test_open_orders_are_read_in_every_coin_and_skip_what_has_nothing_left(account):
+    acct, state = account
+
+    def pages(query):
+        if query.get("cursor") != "next":
+            return ok({"list": [order_row(SYMBOL),
+                                order_row("HYPE-25DEC26-60-P-USDT", "Buy", "10", "4", "3.6", "iv", "0.82")],
+                       "nextPageCursor": "next"})
+        return ok({"list": [order_row(SYMBOL, left="0")], "nextPageCursor": ""})
+
+    state["routes"]["/v5/order/realtime"] = pages
+    by_price, by_iv = acct.open_orders()
+    queries = [parse_qs(urlsplit(p).query) for p in state["requests"]]
+    assert len(queries) == 2
+    # no coin named, so Bybit answers for every coin, HYPE included
+    assert all(q["category"] == ["option"] and "baseCoin" not in q for q in queries)
+    assert (by_price.symbol, by_price.side, by_price.left, by_price.filled, by_price.iv) == (SYMBOL, -1, 2.0, 0.0, None)
+    assert by_price.created == NOW - timedelta(hours=2)
+    assert (by_iv.side, by_iv.qty, by_iv.left, by_iv.filled, by_iv.iv) == (1, 10.0, 4.0, 6.0, 0.82)
 
 
 @pytest.mark.parametrize("status", [200, 401])
@@ -453,6 +482,7 @@ def account_app(url: str, state: dict, alerts: AlertSetup | None = None) -> Test
     state["routes"]["/v5/user/query-api"] = key_info(1, (datetime.now(timezone.utc) + timedelta(days=60))
                                                      .strftime("%Y-%m-%dT%H:%M:%SZ"))
     state["routes"]["/v5/execution/list"] = ok({"list": [], "nextPageCursor": ""})
+    state["routes"]["/v5/order/realtime"] = ok({"list": [], "nextPageCursor": ""})
     return TestClient(create_app(demo=True, account=acct, alerts=alerts))
 
 
@@ -485,6 +515,55 @@ def test_live_positions_are_grouped_by_expiry(live_account):
     assert sold["side"] == "sell" and sold["paid"] == pytest.approx(-500.0)
     # no fills came back, so there is no entry to show and no entry fees to count
     assert sold["entry"] is None and sold["entry_fees"] is None
+
+
+def test_each_order_says_what_it_would_do_to_what_you_hold(live_account):
+    client, state = live_account
+    call, put = demo_symbols()
+    eth_call, _ = demo_symbols("ETH")
+    state["routes"]["/v5/position/list"] = ok({"list": [position_row(call, size="2"),
+                                                        position_row(put, "Sell", "1", "500")], "nextPageCursor": ""})
+    state["routes"]["/v5/order/realtime"] = ok({"list": [
+        order_row(eth_call, "Buy", "1", "1"),
+        order_row(call, "Sell", "1", "1"),
+        order_row(call, "Buy", "1", "1"),
+        order_row(put, "Buy", "3", "3"),
+        order_row(put, "Buy", "3", "3", reduce_only=True),
+    ], "nextPageCursor": ""})
+    data = client.get("/api/account").json()
+    assert data["orders_problem"] is None
+    orders = data["orders"]
+    effect = {(o["symbol"], o["side"], o["reduce_only"]): (o["effect"], o["held_size"]) for o in orders}
+    assert effect == {
+        (call, "sell", False): ("closes", 2.0),       # half of what is held
+        (call, "buy", False): ("adds", 2.0),
+        (put, "buy", False): ("flips", 1.0),          # buys back the one sold, then holds two
+        (put, "buy", True): ("closes", 1.0),          # reduce-only stops at buying back the one sold
+        (eth_call, "buy", False): ("opens", None),    # a coin with no position, priced all the same
+    }
+    [group] = data["groups"]
+    assert {o["key"] for o in orders if o["coin"] == "BTC"} == {group["key"]}
+    assert all(o["mark"] > 0 for o in orders)
+    assert [o["coin"] for o in orders] == ["BTC"] * 4 + ["ETH"]
+
+
+def test_orders_that_cannot_be_read_leave_your_positions_on_show(live_account):
+    client, state = live_account
+    call, _ = demo_symbols()
+    state["routes"]["/v5/position/list"] = ok({"list": [position_row(call)], "nextPageCursor": ""})
+    state["routes"]["/v5/order/realtime"] = {"retCode": 10006, "retMsg": "Too many visits!", "result": {}}
+    data = client.get("/api/account").json()
+    assert data["connected"] and data["groups"][0]["legs"][0]["symbol"] == call
+    assert data["orders"] == []
+    assert data["orders_problem"].startswith("Your open orders could not be read") and "10006" in data["orders_problem"]
+
+
+def test_demo_orders_show_a_take_profit_and_an_order_placed_by_volatility():
+    data = TestClient(create_app(demo=True)).get("/api/account").json()
+    orders = data["orders"]
+    assert any(o["effect"] == "closes" and o["reduce_only"] for o in orders)
+    assert any(o["iv"] and o["effect"] == "opens" and o["filled"] > 0 for o in orders)
+    assert all(o["mark"] > 0 for o in orders)
 
 
 def test_a_bought_option_can_be_viewed_at_its_entry(live_account):

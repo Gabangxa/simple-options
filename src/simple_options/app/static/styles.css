@@ -419,6 +419,8 @@ table.grid { width: 100%; border-collapse: collapse; font-size: 0.85rem; backgro
 .holdings th.num { text-align: right; }
 .holdings .day { white-space: nowrap; }
 .holdings .what { min-width: 12rem; }
+/* what an order would do is a short sentence: squeezed, it stacks a word to a line */
+.holdings .effect { min-width: 10rem; }
 .holdings .muted { color: var(--muted); }
 .holdings .unpriced { color: var(--warn); }
 .holdings tr.group th { padding-top: 0.9rem; color: var(--ink); font-weight: 600; white-space: normal; }

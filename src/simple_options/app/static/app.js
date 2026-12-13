@@ -1636,6 +1636,7 @@ function drawAccount() {
     const legs = data.groups.flatMap((g) => g.legs);
     if (legs.length) out.push(accountTotals(data.totals, legs), el("div", { class: "book-scroll" }, holdingsTable(data.groups)));
     else out.push(el("p", { class: "sub" }, "No open option positions on Bybit."));
+    out.push(...ordersBlock(data));
     out.push(keyLine(data));
     if (data.alerts) out.push(alertsLine(data.alerts));
   }
@@ -1719,6 +1720,79 @@ function groupRow(g, span) {
     el("th", { scope: "rowgroup", colspan: String(span) },
       g.coin ? el("span", { class: "coin-tag" }, g.coin) : null, " ", el("span", { class: "group-when" }, when), " ",
       result, " ", view, alertControls(g)));
+}
+
+/* ---------- your open orders ---------- */
+
+function ordersBlock(data) {
+  // a server started before open orders were added sends none: say nothing rather than "no orders"
+  if (!("orders" in data)) return [];
+  if (data.orders_problem) return [el("p", { class: "error" }, data.orders_problem)];
+  const orders = data.orders;
+  if (!orders.length) return [el("p", { class: "sub" }, "No open option orders on Bybit.")];
+  const heads = ["Order", "#Price", "#Mark now", "#Pay or receive", "If it fills", "Placed"];
+  const rows = [];
+  let key;
+  for (const o of orders) {
+    if (o.key !== key || !o.key) rows.push(orderGroupRow(o, heads.length));
+    key = o.key;
+    rows.push(orderRow(o));
+  }
+  return [
+    el("p", { class: "book-total" }, el("b", {}, `${orders.length} open order${orders.length === 1 ? "" : "s"}`),
+      " waiting to fill on Bybit."),
+    el("div", { class: "book-scroll" },
+      el("table", { class: "holdings orders" }, el("thead", {}, headRow(heads)), el("tbody", {}, ...rows))),
+  ];
+}
+
+function orderGroupRow(o, span) {
+  const when = o.expiry ? `${shortDate(new Date(o.expiry))}, ${dayLabel(o.days_to_expiry)} left` : "";
+  return el("tr", { class: "group" },
+    el("th", { scope: "rowgroup", colspan: String(span) },
+      o.coin ? el("span", { class: "coin-tag" }, o.coin) : null, " ", el("span", { class: "group-when" }, when)));
+}
+
+function contracts(n) {
+  return num(n, n % 1 ? 2 : 0);
+}
+
+function orderEffect(o) {
+  const held = o.held_size;
+  switch (o.effect) {
+    case "adds": return `Adds to the ${contracts(held)} you hold`;
+    case "closes":
+      return o.left >= held ? `Closes all ${contracts(held)} you hold` : `Closes ${contracts(o.left)} of the ${contracts(held)} you hold`;
+    case "flips": return `Closes the ${contracts(held)} you hold and opens ${contracts(o.left - held)} the other way`;
+    default: return o.side === "buy" ? "Opens a new position" : "Opens a new sold position";
+  }
+}
+
+function orderRow(o) {
+  const ref = o.forward ?? Math.max(Math.abs(o.price), 1);
+  const kind = o.type === "C" ? "call" : o.type === "P" ? "put" : "";
+  const filled = o.filled > 0 ? `, ${contracts(o.filled)} of ${contracts(o.qty)} filled` : "";
+  const what = el("td", { class: "what" },
+    `${o.side === "buy" ? "Buy" : "Sell"} ${contracts(o.left)} × ${o.strike != null ? price(o.strike, ref) : ""} ${kind}`,
+    el("small", {}, `${o.symbol}${filled}`));
+  const at = el("td", { class: "num" }, money(o.price, ref),
+    el("small", {}, o.iv != null ? `placed at ${(100 * o.iv).toFixed(1)}% IV` : "each"));
+  let mark = el("td", { class: "num muted" }, "–", el("small", {}, "not listed now"));
+  if (o.mark != null && o.mark > 0) {
+    const away = 100 * (o.price / o.mark - 1);
+    const gap = Math.abs(away) < 0.5 ? "the order is at the mark"
+      : `the order is ${pct(Math.abs(away), 0, false)} ${away > 0 ? "above" : "below"} it`;
+    mark = el("td", { class: "num" }, money(o.mark, ref), el("small", {}, gap));
+  }
+  const total = el("td", { class: "num" }, money(o.left * o.price, ref),
+    el("small", {}, `you ${o.side === "buy" ? "pay" : "receive"}, before fees`));
+  const effect = el("td", { class: "effect" }, orderEffect(o), o.reduce_only ? el("small", {}, "reduce-only") : null);
+  const created = o.created ? new Date(o.created) : null;
+  const time = created?.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  const placed = created
+    ? el("td", { class: "day" }, shortDate(created), el("small", {}, time))
+    : el("td", { class: "day muted" }, "–");
+  return el("tr", {}, what, at, mark, total, effect, placed);
 }
 
 /* ---------- Discord alerts ---------- */

@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
-from ..account import AccountError, DemoAccount, HeldOption, KeyInfo
+from ..account import AccountError, DemoAccount, HeldOption, KeyInfo, OpenOrder, order_effect
 from ..alerts import (
     CHECK_SECONDS,
     FIRST_CHECK_SECONDS,
@@ -391,6 +391,15 @@ def create_app(
             "expires": info.expires.isoformat() if info.expires else None, "days_left": days_left,
         }
 
+    def chain_for(coin: str, chains: dict) -> Chain | HTTPException:
+        """The coin's chain, read once for the whole panel; why it could not be read, if it could not."""
+        if coin not in chains:
+            try:
+                chains[coin] = load_chain(coin)
+            except HTTPException as exc:
+                chains[coin] = exc
+        return chains[coin]
+
     def held_leg(held: HeldOption, chains: dict, fee_rate: float) -> dict:
         """One option you hold, valued at Bybit's mark as if closed now, after the fees to open and close it."""
         try:
@@ -424,12 +433,7 @@ def create_app(
         # fees not found in your history are left out, rather than guessed
         leg["paid"] = premium + (entry.fees if entry else 0.0)
 
-        if option.base not in chains:
-            try:
-                chains[option.base] = load_chain(option.base)
-            except HTTPException as exc:
-                chains[option.base] = exc
-        chain = chains[option.base]
+        chain = chain_for(option.base, chains)
         if isinstance(chain, HTTPException):
             leg["reason"] = chain.detail
             return leg
@@ -499,6 +503,54 @@ def create_app(
             "view": view,
         }
 
+    def order_out(order: OpenOrder, held: dict[str, HeldOption], chains: dict) -> dict:
+        """One order waiting to fill: what it would do to what you hold, and the option's mark now."""
+        mine = held.get(order.symbol)
+        out = {
+            "symbol": order.symbol, "side": "buy" if order.side == 1 else "sell", "qty": order.qty,
+            "filled": order.filled, "left": order.left, "price": order.price, "iv": order.iv,
+            "reduce_only": order.reduce_only, "created": order.created.isoformat() if order.created else None,
+            "effect": order_effect(order, mine), "held_size": mine.size if mine else None,
+            "coin": None, "strike": None, "type": None, "key": None, "expiry": None, "days_to_expiry": None,
+            "mark": None, "forward": None,
+        }
+        try:
+            option = parse_symbol(order.symbol)
+        except ValueError:
+            return out      # shown as Bybit names it, without a mark
+        code = order.symbol.split("-")[1]
+        out.update({
+            "coin": option.base, "strike": option.strike, "type": option.option_type.value,
+            "key": f"{option.base}-{code}", "expiry": option.expiry.isoformat(),
+            "days_to_expiry": max((option.expiry - datetime.now(timezone.utc)).total_seconds() / 86400.0, 0.0),
+        })
+        chain = chain_for(option.base, chains)
+        if isinstance(chain, Chain):
+            try:
+                expiry, quote = chain.find(order.symbol)
+                out.update(mark=quote.mark, forward=expiry.forward)
+            except KeyError:
+                pass        # not listed right now, such as on its expiry day: the order shows without a mark
+        return out
+
+    def open_orders(held: list[HeldOption], chains: dict) -> tuple[list[dict], str | None]:
+        """Your open orders, soonest expiry first, or why they could not be read.
+
+        They are extra detail beside your positions, so a failure to read them is shown in their place
+        and the positions stay on screen.
+        """
+        try:
+            orders = from_source(account.open_orders, "Bybit returned no orders.")
+        except AccountError as exc:
+            return [], f"Your open orders could not be read: {exc}"
+        except HTTPException as exc:
+            return [], f"Your open orders could not be read: {exc.detail}"
+        by_symbol = {h.symbol: h for h in held}
+        out = [order_out(o, by_symbol, chains) for o in orders]
+        out.sort(key=lambda o: (o["expiry"] is None, o["expiry"] or "", o["coin"] or "", o["strike"] or 0.0,
+                                o["type"] or "", o["side"], o["symbol"]))
+        return out, None
+
     @app.get("/api/account")
     def held_positions(fee_rate_pct: float = Query(0.03, ge=0, le=1)):
         if account is None:
@@ -525,6 +577,7 @@ def create_app(
                 groups.setdefault(key, []).append(leg)
         except AccountError as exc:
             return {"connected": False, "reason": "problem", "message": str(exc)}
+        orders, orders_problem = open_orders(held, chains)
         out = [held_group(legs, chains, fee_rate) for _, legs in sorted(groups.items(), key=lambda kv: kv[0])]
         for g in out:
             g["alerts"] = asdict(alerts.store.levels(g["key"])) if g["key"] else None
@@ -532,7 +585,7 @@ def create_app(
         return {
             "connected": True, "source": account.name, "key": key_out(info), "alerts": alerts_status(),
             "as_of": datetime.now(timezone.utc).isoformat(), "fee_rate_pct": fee_rate_pct,
-            "groups": out,
+            "groups": out, "orders": orders, "orders_problem": orders_problem,
             "totals": {
                 "paid": sum(leg["paid"] for leg in priced),
                 "value": sum(leg["value"] for leg in priced),

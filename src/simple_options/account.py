@@ -1,7 +1,7 @@
 """Your open option positions on Bybit, read with a read-only API key.
 
-Nothing here can trade. It sends signed GET requests to three read endpoints: the key's
-own description, your option positions, and your trade history. The app refuses a key
+Nothing here can trade. It sends signed GET requests to four read endpoints: the key's
+own description, your option positions, your open orders, and your trade history. The app refuses a key
 that is allowed to trade. The secret stays in memory and is never sent, logged or
 returned: each request carries an HMAC signature made from it instead.
 
@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .black76 import implied_vol
+from .black76 import price as option_price
 from .fetch import get_body, read_body
 from .market import BYBIT_URL, BybitError, DemoSource
 from .symbols import from_millis, parse_symbol, year_fraction
@@ -144,6 +145,32 @@ class HeldOption:
 
 
 @dataclass(frozen=True)
+class OpenOrder:
+    symbol: str
+    side: int                    # +1 buy, -1 sell
+    qty: float                   # as placed
+    filled: float
+    left: float                  # still waiting to fill
+    price: float                 # for an order placed by volatility, the price Bybit set for it
+    iv: float | None             # the implied volatility it was placed at, decimal; None if placed by price
+    reduce_only: bool
+    created: datetime | None
+
+
+def order_effect(order: OpenOrder, held: HeldOption | None) -> str:
+    """What the order would do to your position in its option if what is left of it filled.
+
+    "opens" a new position, "adds" to the one held, "closes" some or all of it, or "flips" it:
+    closes all of it and opens the rest the other way. A reduce-only order never goes past closing.
+    """
+    if held is None:
+        return "opens"
+    if order.side == held.side:
+        return "adds"
+    return "closes" if order.reduce_only or order.left <= held.size * (1 + 1e-9) else "flips"
+
+
+@dataclass(frozen=True)
 class Fill:
     side: int
     qty: float
@@ -226,6 +253,10 @@ def _side(text: object) -> int:
     return {"Buy": 1, "Sell": -1}.get(str(text), 0)
 
 
+def _millis_time(text: object) -> datetime | None:
+    return from_millis(int(str(text))) if str(text or "").isdigit() else None
+
+
 def _bybit_time(text: object) -> datetime | None:
     try:
         when = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
@@ -293,6 +324,7 @@ class BybitAccount:
         self._lock = threading.Lock()
         self._key_info: tuple[float, KeyInfo] | None = None
         self._positions: tuple[float, list[HeldOption]] | None = None
+        self._orders: tuple[float, list[OpenOrder]] | None = None
         self._entries: dict[tuple, Entry | None] = {}
 
     def __repr__(self) -> str:
@@ -416,16 +448,37 @@ class BybitAccount:
             side, size = _side(row.get("side")), _number(row, "size")
             if side == 0 or size <= 0:
                 continue
-            created = row.get("createdTime")
             held.append(HeldOption(
                 symbol=str(row.get("symbol")), side=side, size=size,
                 avg_price=_number(row, "avgPrice"), mark_price=_number(row, "markPrice"),
-                unrealised_pnl=_number(row, "unrealisedPnl"),
-                created=from_millis(created) if str(created or "").isdigit() else None,
+                unrealised_pnl=_number(row, "unrealisedPnl"), created=_millis_time(row.get("createdTime")),
             ))
         with self._lock:
             self._positions = (time.monotonic(), held)
         return held
+
+    def open_orders(self) -> list[OpenOrder]:
+        """Your option orders still waiting to fill, newest first."""
+        with self._lock:
+            if self._orders and time.monotonic() - self._orders[0] < POSITIONS_CACHE_SECONDS:
+                return self._orders[1]
+        orders = []
+        # Without a coin Bybit answers with option orders in every coin, unlike the trade history.
+        # It lists only orders still open (openOnly=0), 50 at most to a page.
+        for row in self._pages("/v5/order/realtime", {"category": "option", "limit": 50}):
+            side, left = _side(row.get("side")), _number(row, "leavesQty")
+            if side == 0 or left <= 0:
+                continue
+            iv = _number(row, "orderIv")
+            orders.append(OpenOrder(
+                symbol=str(row.get("symbol")), side=side, qty=_number(row, "qty"),
+                filled=_number(row, "cumExecQty"), left=left, price=_number(row, "price"),
+                iv=iv if row.get("placeType") == "iv" and iv > 0 else None,
+                reduce_only=row.get("reduceOnly") is True, created=_millis_time(row.get("createdTime")),
+            ))
+        with self._lock:
+            self._orders = (time.monotonic(), orders)
+        return orders
 
     def _fills(self, symbol: str, since_ms: int) -> Iterator[Fill]:
         """Fills in ``symbol``, newest first, a week at a time back to ``since_ms``."""
@@ -510,6 +563,24 @@ class DemoAccount:
             if not self._held or any(parse_symbol(h.symbol).expiry <= now for h in self._held):
                 self._held = self._build()
             return list(self._held)
+
+    def open_orders(self) -> list[OpenOrder]:
+        """An order to take profit on half the BTC call, and one placed by volatility to open an ETH call."""
+        now = datetime.now(timezone.utc)
+        held = self.positions()
+        btc_call = next(h for h in held if h.symbol.startswith("BTC-"))
+        orders = [OpenOrder(btc_call.symbol, -1, btc_call.size / 2, 0.0, btc_call.size / 2,
+                            btc_call.mark_price * 1.4, None, True, now - timedelta(days=1))]
+        eth_put = parse_symbol(next(h.symbol for h in held if h.symbol.startswith("ETH-")))
+        chain = self._source.chain("ETH")
+        expiry = next((e for e in chain.expiries if e.expiry == eth_put.expiry), None)
+        if expiry is not None:      # gone from the demo chain once it expires, until positions are rebuilt
+            row = min(expiry.rows, key=lambda r: abs(r.strike - expiry.forward * 1.05))
+            # five points of volatility under the mark, and the price Bybit would set for that
+            iv = row.call.mark_iv - 0.05
+            bid = option_price(expiry.forward, row.strike, year_fraction(expiry.expiry, chain.as_of), iv, "C")
+            orders.append(OpenOrder(row.call.symbol, 1, 3.0, 1.0, 2.0, bid, iv, False, now - timedelta(hours=5)))
+        return orders
 
     def entry(self, held: HeldOption) -> Entry | None:
         option = parse_symbol(held.symbol)

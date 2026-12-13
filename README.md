@@ -116,6 +116,8 @@ With a read-only Bybit API key, the panel at the top shows the options you hold 
 - **When you opened it**, the underlying price then, and the implied volatility you paid next to today's. These are rebuilt from your trade history, walking back from now until the fills add up to what you hold. The volatility is implied by your fill price with Black-76, like the rest of the app.
 - **Delta and time decay**, from today's prices.
 
+Under them, **open orders** lists your option orders still waiting to fill: the price (or the implied volatility an order was placed at), how far it is from the mark, what you would pay or receive, and what it would do to what you hold if it filled, such as "Closes 4 of the 8 you hold".
+
 Options held in the same coin and expiry are grouped. **View in the what-if tools** loads a group into the builder at your average entry prices and the fees you paid, so the levers, charts and gamma tools work on what you actually hold. A group the builder cannot take, such as a sold option on its own, says why.
 
 To connect, create a key on Bybit under API management: system-generated, with **Read-only** permission. Then put it in a `.env` file in the folder you start the app from:
@@ -127,7 +129,7 @@ BYBIT_API_SECRET=your secret
 
 Environment variables with the same names work too, and take precedence. `.env` is in `.gitignore`. Then restart the app.
 
-- The app only reads. It calls three read endpoints (the key's own description, your option positions, your trade history) and refuses a key that is allowed to trade.
+- The app only reads. It calls four read endpoints (the key's own description, your option positions, your open orders, your trade history) and refuses a key that is allowed to trade.
 - The secret is never sent, logged or shown. Each request carries an HMAC signature made from it, and the app shows only the key's first and last four characters.
 - Bybit keys that are not bound to an IP address expire, typically after about three months. The panel shows the expiry date and warns two weeks ahead.
 - The app answers only to `127.0.0.1` and `localhost`, so another website cannot read your positions through your browser.
