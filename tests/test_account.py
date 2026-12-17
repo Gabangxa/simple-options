@@ -370,7 +370,8 @@ def test_a_refused_stamp_is_asked_again_by_bybits_clock(account):
                                                             "/v5/user/query-api"]
     again = state["headers"][2]
     assert again["X-BAPI-TIMESTAMP"] == str(ms(NOW) + 7_600)
-    assert again["X-BAPI-SIGN"] == sign(SECRET, ms(NOW) + 7_600, KEY, 5000, urlsplit(state["requests"][2]).query)
+    assert again["X-BAPI-SIGN"] == sign(SECRET, ms(NOW) + 7_600, KEY, int(again["X-BAPI-RECV-WINDOW"]),
+                                        urlsplit(state["requests"][2]).query)
     assert "X-BAPI-API-KEY" not in state["headers"][1]       # the time is public: the key is not sent for it
     acct.positions()                                          # and later requests keep Bybit's clock
     assert state["headers"][3]["X-BAPI-TIMESTAMP"] == str(ms(NOW) + 7_600)
@@ -378,12 +379,12 @@ def test_a_refused_stamp_is_asked_again_by_bybits_clock(account):
 
 def test_refused_twice_with_the_clock_off_says_so(account):
     acct, state = account
-    state["routes"]["/v5/user/query-api"] = out_of_date(7_700)
-    state["routes"]["/v5/market/time"] = bybit_time(7_600)
+    state["routes"]["/v5/user/query-api"] = out_of_date(11_700)
+    state["routes"]["/v5/market/time"] = bybit_time(11_600)
     with pytest.raises(AccountError) as refused:
         acct.key_info()
-    assert str(refused.value) == ("Bybit refused the request twice: it reached Bybit 7.7 s after it was stamped, "
-                                  "and Bybit allows 5. This computer's clock is 7.6 s behind Bybit's: check that "
+    assert str(refused.value) == ("Bybit refused the request twice: it reached Bybit 11.7 s after it was stamped, "
+                                  "and Bybit allows 10. This computer's clock is 11.6 s behind Bybit's: check that "
                                   "it keeps time (chronyc tracking). It is asked again on the next refresh.")
 
 

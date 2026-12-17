@@ -34,9 +34,12 @@ from .market import BYBIT_URL, BybitError, DemoSource
 from .symbols import from_millis, parse_symbol, year_fraction
 
 ENV_KEY, ENV_SECRET = "BYBIT_API_KEY", "BYBIT_API_SECRET"
-RECV_WINDOW_MS = 5000
+RECV_WINDOW_MS = 10000
 # Bybit refuses a signed request stamped more than RECV_WINDOW_MS behind its clock or more than a
 # second ahead of it. A clock out of step and a request held up on the way get this same answer.
+# 10 s, not Bybit's usual 5: in December 2026 requests from this host reached Bybit 5.3 to 8.1 s after
+# their stamp while the clock was 0.0 s off, so the connection stalls, not the clock. The app only
+# reads, so a wider window lets nothing through that could trade.
 OUT_OF_DATE = 10002
 TIME_PATH = "/v5/market/time"
 # Bybit's answer to the time could have been stamped at any moment of its round trip, so a reading
