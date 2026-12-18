@@ -6,6 +6,7 @@ so nothing on this computer is opened to the internet. It only reads your accoun
 can place or change an order, and the Bybit key is read-only anyway.
 
     /positions                          each position, valued after fees, with its alert levels
+    /outlook position                   what a position needs from the price, day by day, from option prices
     /alerts                             whether alerts are on, and each position's levels
     /alert set position profit loss     a position's levels, in percent of what you paid
     /alert on|off [position] [kind]     switch alerts, for one position or for all
@@ -27,6 +28,7 @@ import traceback
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -86,6 +88,19 @@ def positions_reply(app: AppClient) -> list[str]:
         return split_message(positions_text(app.call("GET", "/api/account")))
     except AppError as exc:
         return [str(exc)]
+
+
+def outlook_reply(app: AppClient, position: str) -> list[str]:
+    try:
+        account = app.call("GET", "/api/account?outlook=true")
+        if not account.get("connected"):
+            return [not_connected(account)]
+        key = find_key(position, [g["key"] for g in account["groups"] if g.get("key")])
+    except AppError as exc:
+        return [str(exc)]
+    group = next(g for g in account["groups"] if g.get("key") == key)
+    book = next((b for b in account.get("books") or [] if b.get("coin") == group["coin"]), None)
+    return split_message(outlook_text(group, book))
 
 
 def alerts_reply(app: AppClient) -> list[str]:
@@ -186,6 +201,109 @@ def group_lines(g: dict) -> list[str]:
     return lines
 
 
+def _day(iso: str, weekday: bool = False) -> str:
+    when = datetime.fromisoformat(iso)
+    return f"{when:%a} {when.day} {when:%b}" if weekday else f"{when.day} {when:%b}"
+
+
+def _signed(x: float) -> str:
+    """An amount with its sign; one that rounds to nothing, such as a break-even's, carries none."""
+    text = f"{x:+.2f}"
+    return "0.00" if float(text) == 0 else text
+
+
+def _chance(c: float | None) -> str:
+    if c is None:
+        return "no market chance to read"
+    p = 100 * c
+    return "under 1%" if 0 < p < 1 else "over 99%" if 99 < p < 100 else f"{p:.0f}%"
+
+
+def _prices(xs: list[float]) -> str:
+    return " or ".join(fmt_number(x) for x in xs) if xs else "-"
+
+
+LEVEL_WORDS = {
+    "breakeven": "break-even",
+    "today": "the same result as today",
+    "profit_alert": "your profit alert",
+    "most_gain": "the most it can make, at or {side} this",
+    "most_loss": "at or {other} this, all you paid is lost",
+}
+
+
+def outlook_text(g: dict, book: dict | None = None) -> str:
+    """What one position needs from the price, and, if you hold the coin on other dates too, all of it together."""
+    key, coin, o = g["key"], g["coin"], g.get("outlook")
+    if not o:
+        return f"**{key}**: {g.get('outlook_problem') or 'cannot be worked out right now.'}"
+    when = _day(o["expiry"])
+    head = f"**{key}**, {o['days_to_expiry']:.1f} days left: {_signed(o['pnl_now'])} USDT after fees"
+    if g.get("pnl_pct") is not None:
+        head += f" ({g['pnl_pct']:+.0f}%)"
+    lines = [head + "."]
+    bes = [lv for lv in o["levels"] if lv["kind"] == "breakeven"]
+    if len(bes) == 1:
+        b = bes[0]
+        lines.append(f"To make money it needs {coin} {b['side']} **{fmt_number(b['price'])}** on {when} "
+                     f"({b['move_pct']:+.1f}%): option prices put the chance at **{_chance(b['chance'])}**.")
+    elif len(bes) == 2 and bes[0]["side"] != bes[1]["side"]:
+        high, low = (fmt_number(b["price"]) for b in bes)      # levels come highest price first
+        where = (f"below **{low}** or above **{high}**" if bes[0]["side"] == "above"
+                 else f"between **{low}** and **{high}**")
+        lines.append(f"To make money it needs {coin} {where} on {when}: option prices put the chance at "
+                     f"**{_chance(o['chance_of_profit'])}**.")
+    elif bes:
+        lines.append(f"It breaks even at {_prices([b['price'] for b in bes])} on {when}.")
+    else:
+        lines.append(f"No price on {when} gets back what you paid, after fees.")
+    last = o["decay"][-1]
+    lines.append(f"If {coin} stays at {fmt_number(o['forward'])}, the result goes from {_signed(o['pnl_now'])} today "
+                 f"to {_signed(last['pnl_unchanged'])} at expiry; time decay {'costs' if o['theta_now'] <= 0 else 'earns'} "
+                 f"about {abs(o['theta_now']):.2f} a day now.")
+    lines += ["", f"Prices that matter on {when}:"]
+    for lv in o["levels"]:
+        words = LEVEL_WORDS.get(lv["kind"], lv["kind"]).format(
+            side=lv["side"], other="above" if lv["side"] == "below" else "below")
+        if lv["kind"] == "profit_alert" and g.get("alerts"):
+            words += f" (+{g['alerts']['profit_pct']:g}%)"
+        lines.append(f"- {fmt_number(lv['price'])} ({lv['move_pct']:+.1f}%): {_signed(lv['pnl'])}, "
+                     f"{_chance(lv['chance'])} it ends {lv['side']}; {words}")
+    if o["market_range"]:
+        q = {round(x["chance_below"], 2): fmt_number(x["price"]) for x in o["market_range"]}
+        lines.append(f"Option prices put {coin} on {when}: 10% below {q[0.1]}, 25% below {q[0.25]}, middle {q[0.5]}, "
+                     f"75% below {q[0.75]}, 90% below {q[0.9]}.")
+    lines += ["", f"Day by day: break-even / to keep today's result / result if {coin} stays at {fmt_number(o['forward'])}"]
+    for r in o["decay"]:
+        day = _day(r["at"], weekday=True) + (", expiry" if r["at_expiry"] else "")
+        lines.append(f"- {day}: {_prices(r['breakevens'])} / {_prices(r['hold'])} / {_signed(r['pnl_unchanged'])}")
+    if book and not book.get("problem"):
+        lines += ["", book_line(book)]
+    lines.append("From option prices today: what the market charges for each outcome, not a forecast.")
+    return "\n".join(lines)
+
+
+def book_line(b: dict) -> str:
+    def zone(z: dict) -> str:
+        if z["low"] is None and z["high"] is None:
+            return "at any price"
+        if z["low"] is None:
+            return f"below {fmt_number(z['high'])}"
+        if z["high"] is None:
+            return f"above {fmt_number(z['low'])}"
+        return f"between {fmt_number(z['low'])} and {fmt_number(z['high'])}"
+    zones = [zone(z) for z in b["zones"]]
+    ahead = ("behind at every price" if not zones else
+             f"ahead only if {b['coin']} ends " + (zones[0] if len(zones) == 1 else f"{', '.join(zones[:-1])} or {zones[-1]}"))
+    text = f"All your {b['coin']} positions together on {_day(b['horizon'])} are {ahead}"
+    if zones and b.get("chance_ahead") is not None:
+        text += f" ({_chance(b['chance_ahead'])})"
+    text += "."
+    if b.get("worst_price") is not None:
+        text += f" The worst place to be is about {fmt_number(b['worst_price'])}, at {_signed(b['worst_pnl'])}."
+    return text
+
+
 def alerts_text(account: dict) -> str:
     if not account.get("connected"):
         return not_connected(account)
@@ -276,7 +394,7 @@ def build_bot(app: AppClient, owner_id: int):
             await tree.sync()
 
         async def on_ready(self) -> None:
-            print(f"Connected to Discord as {self.user}. Commands: /positions, /alerts, /alert.")
+            print(f"Connected to Discord as {self.user}. Commands: /positions, /outlook, /alerts, /alert.")
 
     # no intents: slash commands reach the bot whatever it is allowed to read, and it reads no messages
     client = Bot(intents=discord.Intents.none(), allowed_mentions=discord.AllowedMentions.none())
@@ -300,6 +418,12 @@ def build_bot(app: AppClient, owner_id: int):
     @tree.command(name="positions", description="Your Bybit option positions, valued after fees")
     async def positions(interaction) -> None:
         await reply(interaction, positions_reply)
+
+    @tree.command(name="outlook", description="What a position needs from the price, day by day, from option prices")
+    @app_commands.describe(position="The position, such as HYPE-25DEC26")
+    @app_commands.autocomplete(position=position_choices)
+    async def outlook(interaction, position: str) -> None:
+        await reply(interaction, outlook_reply, position)
 
     @tree.command(name="alerts", description="Whether Discord alerts are on, and each position's levels")
     async def alerts(interaction) -> None:
