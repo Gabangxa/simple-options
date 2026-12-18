@@ -167,3 +167,16 @@ class Smile:
 
     def prob_between(self, low: float, high: float) -> float:
         return max(self.prob_above(low) - self.prob_above(high), 0.0)
+
+    def quantile(self, chance_below: float) -> float:
+        """The price the market gives a ``chance_below`` chance of ending below, by bisection."""
+        lo, hi = self.forward * 1e-3, self.forward * 1e3
+        for _ in range(100):
+            mid = math.sqrt(lo * hi)
+            if 1.0 - self.prob_above(mid) < chance_below:
+                lo = mid
+            else:
+                hi = mid
+            if hi / lo < 1 + 1e-9:
+                break
+        return math.sqrt(lo * hi)

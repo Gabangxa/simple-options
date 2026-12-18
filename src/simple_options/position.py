@@ -308,7 +308,16 @@ class Position:
         return sorted({*dense, *self.strikes})
 
     def breakevens(self) -> list[float]:
-        f = self.payoff_at_expiry
+        return self.prices_at_expiry(0.0)
+
+    def prices_at_expiry(self, pnl: float) -> list[float]:
+        """The prices at which the result at expiry, fees included, is ``pnl``, lowest first.
+
+        With ``pnl`` of zero these are the break-evens.
+        """
+        def f(x: float) -> float:
+            return self.payoff_at_expiry(x) - pnl
+
         points = self._scan_points()
         values = [f(x) for x in points]
         # the payoff keeps rising past the last point when calls are net long
@@ -318,9 +327,11 @@ class Position:
             points.append(top)
             values.append(f(top))
         found: list[float] = []
+        previous = None
         for (x0, y0), (x1, y1) in zip(zip(points, values), zip(points[1:], values[1:])):
             if y0 == 0:
-                if not found or abs(found[-1] - x0) > 1e-9 * x0:
+                # a run of prices that all give ``pnl``, such as a plateau between two spreads, counts once
+                if previous != 0:
                     found.append(x0)
             elif y0 * y1 < 0:
                 a, b, ya = x0, x1, y0
@@ -334,6 +345,7 @@ class Position:
                     else:
                         b = m
                 found.append(0.5 * (a + b))
+            previous = y0
         return found
 
     def max_gain(self) -> float | None:

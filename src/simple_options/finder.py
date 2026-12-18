@@ -237,20 +237,6 @@ def _candidates(calls: list[_Option], puts: list[_Option]):
                 yield "strangle", f"Buy the {k(p.strike)} put and the {k(c.strike)} call", [(p, 1), (c, 1)]
 
 
-def _market_quantile(smile: Smile, prob_above: float) -> float:
-    """The price the smile gives a ``prob_above`` chance of ending above, by bisection."""
-    lo, hi = smile.forward * 1e-3, smile.forward * 1e3
-    for _ in range(100):
-        mid = math.sqrt(lo * hi)
-        if smile.prob_above(mid) > prob_above:
-            lo = mid
-        else:
-            hi = mid
-        if hi / lo < 1 + 1e-9:
-            break
-    return math.sqrt(lo * hi)
-
-
 def find_trades(
     chain: Chain, expiry_code: str, view: View, price_at: str = "market", fee_rate: float | None = 0.0003,
 ) -> Found:
@@ -307,7 +293,7 @@ def find_trades(
     in_range = market_range = None
     if smile is not None and t > 0:
         in_range = smile.prob_between(view.low, view.high)
-        market_range = [_market_quantile(smile, 0.9), _market_quantile(smile, 0.1)]
+        market_range = [smile.quantile(0.1), smile.quantile(0.9)]
     return Found(
         coin=chain.coin, expiry_code=expiry.code, expiry=expiry.expiry.isoformat(), days=expiry.days,
         forward=expiry.forward, low=view.low, high=view.high, median=view.median,
