@@ -11,3 +11,6 @@ raw/
 # API keys: never committed
 .env
 .env.*
+
+# Claude Code notes for one machine
+CLAUDE.local.md
