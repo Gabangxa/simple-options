@@ -435,6 +435,21 @@ table.grid { width: 100%; border-collapse: collapse; font-size: 0.85rem; backgro
 .holdings tr.group small { margin-left: 0.5rem; color: var(--muted); font-weight: 400; }
 .holdings tr.viewing td, .holdings tr.viewing th { background: var(--accent-soft); }
 .coin-tag { font-size: 0.7rem; font-weight: 600; color: var(--muted); border: 1px solid var(--rule); border-radius: 4px; padding: 0 0.3rem; }
+/* under each position: what it needs from the price, and its detail when opened */
+.holdings tr.outlook td { padding-top: 0.2rem; padding-bottom: 0.6rem; }
+.outlook-line { margin: 0; max-width: 95ch; font-size: 0.85rem; }
+.outlook-line .toggle { margin-left: 0.4rem; padding: 0.1rem 0.55rem; font-size: 0.8rem; }
+.outlook-detail { display: grid; gap: 0.45rem; margin-top: 0.6rem; padding: 0.7rem 0.85rem; border: 1px solid var(--rule); border-radius: 8px; font-size: 0.85rem; }
+.outlook-detail p { margin: 0; max-width: 85ch; }
+/* tables inside a grid would stretch to its width: keep them as wide as their numbers */
+.outlook-detail .read-table { margin: 0; justify-self: start; }
+.holdings .outlook-detail .read-table td { padding: 0.2rem 1.1rem 0.2rem 0; vertical-align: baseline; }
+.outlook-detail .read-table td:last-child, .book-all .read-table td:last-child,
+.outlook-detail .read-table th:last-child, .book-all .read-table th:last-child { text-align: left; color: var(--muted); }
+/* all the positions in one coin, together */
+.book-all { display: grid; gap: 0.4rem; min-width: 0; }
+.book-all .read-note { margin-top: 0; }
+.book-all .read-table td, .book-all .read-table th { padding-right: 1.1rem; }
 
 /* the Bybit position being viewed in the builder */
 .held-box { margin-top: 0.75rem; }

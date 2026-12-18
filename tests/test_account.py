@@ -750,3 +750,56 @@ def test_the_alert_timer_runs_with_the_server_only(fake_bybit, monkeypatch):
                 break
             time.sleep(0.05)
     assert len(state["posted"]) == 1 and state["posted"][0][1]["content"].startswith("**Profit alert: BTC")
+
+
+# ---------------------------------------------------------------------------
+# what each position needs from the price
+
+
+def test_the_outlook_is_worked_out_only_when_asked_for():
+    client = TestClient(create_app(demo=True))
+    plain = client.get("/api/account").json()
+    assert plain["books"] is None and all("outlook" not in g for g in plain["groups"])
+    data = client.get("/api/account?outlook=true").json()
+    for g in data["groups"]:
+        o = g["outlook"]
+        assert g["outlook_problem"] is None and o["expiry"] == g["expiry"]
+        assert any(lv["kind"] == "breakeven" for lv in o["levels"])
+        assert 0 < o["chance_of_profit"] < 1 and len(o["market_range"]) == 5
+        assert o["decay"][-1]["at_expiry"] and o["decay"][-1]["at"] == g["expiry"]
+        # today's result, read the way the panel reads it, to within the model's distance from Bybit's marks
+        assert o["pnl_now"] == pytest.approx(g["pnl"], abs=0.02 * g["cost"])
+
+
+def test_a_coin_held_on_two_dates_is_also_shown_all_together():
+    data = TestClient(create_app(demo=True)).get("/api/account?outlook=true").json()
+    btc = [g["key"] for g in data["groups"] if g["coin"] == "BTC"]
+    [book] = data["books"]
+    assert book["coin"] == "BTC" and book["keys"] == btc and book["left_out"] == []
+    first = next(g for g in data["groups"] if g["key"] == btc[0])
+    assert book["horizon"] == first["expiry"]
+    for row in book["rows"]:
+        assert row["total"] == pytest.approx(sum(row["pnls"])) and len(row["pnls"]) == 2
+    assert book["pnl_now"] == pytest.approx(sum(g["outlook"]["pnl_now"] for g in data["groups"] if g["coin"] == "BTC"))
+
+
+def test_the_profit_alert_level_follows_the_alert_setting():
+    client = TestClient(create_app(demo=True))
+    eth = next(g for g in client.get("/api/account").json()["groups"] if g["coin"] == "ETH")
+    client.put(f"/api/alerts/{eth['key']}", json={"profit_pct": 20})
+    g = next(g for g in client.get("/api/account?outlook=true").json()["groups"] if g["key"] == eth["key"])
+    [level] = [lv for lv in g["outlook"]["levels"] if lv["kind"] == "profit_alert"]
+    assert level["pnl"] == pytest.approx(0.2 * g["cost"])
+    client.put(f"/api/alerts/{eth['key']}", json={"profit_on": False})
+    g = next(g for g in client.get("/api/account?outlook=true").json()["groups"] if g["key"] == eth["key"])
+    assert not [lv for lv in g["outlook"]["levels"] if lv["kind"] == "profit_alert"]
+
+
+def test_a_position_the_builder_cannot_take_says_why_it_has_no_outlook(live_account):
+    client, state = live_account
+    _, put = demo_symbols()
+    state["routes"]["/v5/position/list"] = ok({"list": [position_row(put, side="Sell")], "nextPageCursor": ""})
+    data = client.get("/api/account?outlook=true").json()
+    [g] = data["groups"]
+    assert g["outlook"] is None and g["outlook_problem"] == g["view"]["reason"] and g["outlook_problem"]
+    assert data["books"] == []

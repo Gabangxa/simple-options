@@ -530,7 +530,8 @@ class BybitAccount:
 class DemoAccount:
     """Sample positions on the demo chain, so the panel can be tried without a key.
 
-    A bought BTC call, and an ETH put spread so that a sold option is on show too.
+    A bought BTC call, an ETH put spread so that a sold option is on show too, and a bought BTC
+    put on a later date, so that the BTC positions are also shown together.
     """
 
     name = "demo"
@@ -547,9 +548,12 @@ class DemoAccount:
     def _build(self) -> list[HeldOption]:
         now = datetime.now(timezone.utc)
         held = []
-        for coin, picks in (("BTC", [(1, "C", 1.05, 0.5)]), ("ETH", [(1, "P", 0.95, 2.0), (-1, "P", 0.88, 2.0)])):
+        # coin, the fewest days the expiry is away, and each option: side, call or put, strike over forward, size
+        for coin, days, picks in (("BTC", 5, [(1, "C", 1.05, 0.5)]),
+                                  ("ETH", 5, [(1, "P", 0.95, 2.0), (-1, "P", 0.88, 2.0)]),
+                                  ("BTC", 20, [(1, "P", 0.92, 0.5)])):
             chain = self._source.chain(coin)
-            expiry = next(e for e in chain.expiries if e.days >= 5)
+            expiry = next(e for e in chain.expiries if e.days >= days)
             for side, kind, moneyness, size in picks:
                 row = min(expiry.rows, key=lambda r: abs(r.strike - expiry.forward * moneyness))
                 quote = row.call if kind == "C" else row.put

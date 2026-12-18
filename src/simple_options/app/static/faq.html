@@ -173,8 +173,8 @@ scripts/install-desktop.sh --uninstall  # remove it</code></pre>
       <h2 id="market-title">Reading the market</h2>
 
       <div class="faq-q" id="market-what">
-        <h3>What are the four buttons under the forward price?</h3>
-        <p>The market read for the expiry you picked: <b>Volatility</b>, <b>Skew</b>, <b>Open contracts</b> and <b>Perpetual</b>. Each shows its reading in a word or two; click one for the numbers, what they mean and a table across expiry dates, and click it again to close. None of it is a forecast, and none of it changes a price or a result anywhere else in the app.</p>
+        <h3>What are the buttons under the forward price?</h3>
+        <p>The market read for the expiry you picked: <b>Price</b>, <b>Volatility</b>, <b>Skew</b>, <b>Open contracts</b> and <b>Perpetual</b>. Each shows its reading in a word or two; click one for the numbers, what they mean and a table across expiry dates, and click it again to close. None of it is a forecast, and none of it changes a price or a result anywhere else in the app.</p>
       </div>
 
       <div class="faq-q" id="market-vol">
@@ -206,6 +206,11 @@ scripts/install-desktop.sh --uninstall  # remove it</code></pre>
       <div class="faq-q" id="market-crowd">
         <h3>What does the Perpetual reading show?</h3>
         <p>What traders of the coin's USDT perpetual on Bybit are doing over the past week: funding (positive means traders holding leveraged longs pay those holding shorts), the share of accounts that are net long, and open interest. It is context: on their own these readings say little about where the price goes next, though very lopsided ones show a crowded trade that can unwind sharply.</p>
+      </div>
+
+      <div class="faq-q" id="market-price">
+        <h3>What does the Price reading show?</h3>
+        <p>How the coin's USDT perpetual has moved over the last 24 hours and 7 days, and where it sits in its range over the last 30 days. For any coin but BTC, BTC's moves are shown beside it, as a read on the crypto market as a whole, with how many percentage points the coin did better or worse over those 7 days. Deribit's BTC volatility index (DVOL) says whether options across the market are priced for bigger moves than usual. It is context, not a forecast.</p>
       </div>
 
       <div class="faq-q" id="market-refresh">
@@ -326,6 +331,17 @@ BYBIT_API_SECRET=your secret</code></pre></li>
       <div class="faq-q" id="view-held">
         <h3>Can I run what-ifs on what I hold?</h3>
         <p>Yes. <b>View in the what-if tools</b> loads a group (same coin and expiry) into the builder at your average entry prices and the fees you actually paid. A group the builder cannot take, such as a sold option on its own, says why.</p>
+      </div>
+
+      <div class="faq-q" id="held-needs">
+        <h3>What does the line under each position tell me?</h3>
+        <p>What the position needs from the price by its expiry, and the chance option prices give that, such as "To make money it needs HYPE below 57.42 on 25 Dec: option prices put the chance at 14%." <b>What it needs, day by day</b> shows the prices that matter at expiry (break-even, the price that gives today's result, your profit alert, where it makes the most and where all you paid is lost), the range the market puts the price in on that date, and for each day to expiry the break-even, the price that keeps today's result, and the result if the price does not move. The break-even before expiry is closer than the one at expiry because the options still have time value; time decay moves it each day.</p>
+        <p>The chances are read from the expiry's volatility skew: what the market charges for each outcome today, not a forecast. Where a side of a price is not better all the way, as past a butterfly's far wing, no chance is given for it.</p>
+      </div>
+
+      <div class="faq-q" id="held-together">
+        <h3>What is "all your positions together"?</h3>
+        <p>When you hold one coin on more than one expiry date, the panel adds them up on the date the first one expires: where they are ahead together, the market's chance of that, and the worst likely price to be at. The later positions are valued on that date with the time they still have left, at today's implied volatility, with their price moving in proportion to their own forward. Use it to see whether two positions work against each other, for example a bought put spread and a bought call that both lose if the price stays put.</p>
       </div>
     </section>
 

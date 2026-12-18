@@ -622,6 +622,20 @@ def test_market_read_says_when_a_coin_has_no_volatility_index():
     assert "BTC and ETH only" in d["vol_index_problem"]
 
 
+def test_market_read_has_the_price_and_btc_for_the_market_as_a_whole():
+    d = client.get("/api/market-read/ETH").json()
+    p = d["price"]
+    assert p["symbol"] == "ETHUSDT" and d["price_problem"] is None
+    assert p["low_24h"] <= p["last"] <= p["high_24h"]
+    assert p["low_30d"] <= p["last"] <= p["high_30d"] and 0 <= p["place_30d"] <= 1
+    b = d["benchmark"]
+    assert b["coin"] == "BTC" and b["vol_index"]["name"] == "DVOL" and d["benchmark_problem"] is None
+    assert b["lead_7d_points"] == pytest.approx(p["change_7d_pct"] - b["change_7d_pct"])
+    # BTC is the market as a whole: its own readings say it
+    btc = client.get("/api/market-read/BTC").json()
+    assert btc["price"]["symbol"] == "BTCUSDT" and btc["benchmark"] is None and btc["benchmark_problem"] is None
+
+
 def test_market_read_unknown_coin():
     assert client.get("/api/market-read/NOPE").status_code == 404
 
@@ -696,6 +710,22 @@ def test_market_read_without_deribit_shows_bybit_alone(live_client):
     assert d["crowd"] is not None
 
 
+def test_market_read_reads_the_perpetuals_price_from_bybit(live_client):
+    live, state = live_client
+    as_of = FAKE_EXPIRY - timedelta(days=10.4)
+    routes = fake_reads(as_of, fake_market(as_of, [100_000], [100.0] * 2), {})
+    options = routes["/v5/market/tickers"]
+    linear = {"retCode": 0, "retMsg": "OK", "time": millis(as_of), "result": {"list": [
+        {"symbol": "BTCUSDT", "lastPrice": "101", "prevPrice24h": "100", "highPrice24h": "102", "lowPrice24h": "99"}]}}
+    routes["/v5/market/tickers"] = lambda q: options if q.get("category") == "option" else linear
+    state["routes"] = routes
+    d = live.get("/api/market-read/BTC").json()
+    assert d["price"]["last"] == 101 and d["price"]["change_24h_pct"] == pytest.approx(1.0)
+    # the fake's daily closes rise 1% a day
+    assert d["price"]["change_7d_pct"] == pytest.approx(100 * (1.01 ** 7 - 1))
+    assert any("category=linear" in r and "symbol=BTCUSDT" in r for r in state["requests"])
+
+
 def test_market_read_without_a_perpetual_still_reads_the_options(live_client):
     live, state = live_client
     as_of = FAKE_EXPIRY - timedelta(days=10.4)
@@ -706,6 +736,7 @@ def test_market_read_without_a_perpetual_still_reads_the_options(live_client):
     state["routes"] = routes
     d = live.get("/api/market-read/BTC").json()
     assert d["crowd"] is None and "no BTC USDT perpetual" in d["crowd_problem"]
+    assert d["price"] is None and "no BTC USDT perpetual" in d["price_problem"]
     assert "no BTC USDT perpetual" in d["history_problem"]
     assert d["expiries"][0]["atm_iv"] == pytest.approx(0.5) and d["expiries"][0]["vol_tag"] is None
 

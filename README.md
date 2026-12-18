@@ -63,8 +63,9 @@ Questions about using it are answered on the **FAQ** page, linked from the top b
 
 ### The market read
 
-Under the forward price, four readings for the chosen expiry. Each shows a word or two; click it for the numbers, what they mean and a table across expiry dates.
+Under the forward price, five readings for the chosen expiry. Each shows a word or two; click it for the numbers, what they mean and a table across expiry dates.
 
+- **Price**: the move over 24 hours and 7 days on the coin's USDT perpetual, and where the price sits in its 30-day range. For any coin but BTC, BTC's own moves are shown beside it for the market as a whole, with how many percentage points the coin did better or worse over the 7 days, and where Deribit's BTC volatility index sits in its past year.
 - **Volatility**: whether options on that date are cheap or rich against the price's own recent moves. At-the-money implied volatility is compared with the realized volatility of as many past days as the date has left (7 to 90). From 10% below to 20% above reads as usual, because implied volatility tends to sit a little above the moves that follow. Every expiry tab carries its reading, so the cheapest dates stand out. For BTC and ETH, Deribit's volatility index (DVOL) shows where today's level sits in its past year.
 - **Skew**: which side costs more, from the 25-delta call and put (the risk reversal), and how much the far strikes are priced above the middle.
 - **Open contracts**: where traders hold options on that date, on Bybit and Deribit together. Each strike in the chain carries a bar of its open calls and puts, and the strikes with the most calls, the most puts and max pain (the settlement price at which those options would pay their holders the least) are labelled.
@@ -115,6 +116,11 @@ With a read-only Bybit API key, the panel at the top shows the options you hold 
 - **Profit or loss after fees**: what it is worth at Bybit's mark, less what you paid, the fees you paid to open it, and the fee to close it at your fee rate. Bybit's own figure, before fees, is shown under it.
 - **When you opened it**, the underlying price then, and the implied volatility you paid next to today's. These are rebuilt from your trade history, walking back from now until the fills add up to what you hold. The volatility is implied by your fill price with Black-76, like the rest of the app.
 - **Delta and time decay**, from today's prices.
+- **What it needs from the price**: one line under each group, such as "To make money it needs HYPE below 57.42 on 25 Dec (-9.7%): option prices put the chance at 14%." **What it needs, day by day** opens the detail: the prices that matter at expiry (break-even, the price that gives today's result, your profit alert level, where it makes the most and loses all), each with the market's chance of ending past it; the range option prices put the price in on that date; and a row for each day to expiry with that day's break-even, the price that keeps today's result, and the result if the price does not move.
+
+The chances come from the expiry's volatility skew, the way the market prices each outcome today, so they are not a forecast. Before expiry, implied volatility follows the skew as the price moves, as in the what-if tools.
+
+When you hold one coin on more than one expiry date, **all your positions in that coin together** are shown under the table, on the date the first of them expires: the prices at which they are ahead together, the market's chance of that, and the worst likely price to be at. Later positions are valued on that date at today's implied volatility, with their price moving in proportion to their own forward.
 
 Under them, **open orders** lists your option orders still waiting to fill: the price (or the implied volatility an order was placed at), how far it is from the mark, what you would pay or receive, and what it would do to what you hold if it filled, such as "Closes 4 of the 8 you hold".
 
@@ -155,7 +161,7 @@ Both are optional and only read: neither can place or change an order. Both work
 2. Add it to `.env` as `DISCORD_WEBHOOK_URL=...`. Treat it like a password: anyone with it can post to the channel.
 3. Run `scripts/install-desktop.sh` again (or `systemctl --user restart simple-options`), then use "Send a test message" under your positions.
 
-**The bot** answers you, and only you, with replies only you can see: `/positions`, `/alerts`, `/alert set position profit loss`, and `/alert on` or `/alert off` for one position or all of them. It connects out to Discord, so nothing on your computer is opened to the internet. To set it up:
+**The bot** answers you, and only you, with replies only you can see: `/positions`, `/outlook position` (what a position needs from the price, day by day, as under it in the app), `/alerts`, `/alert set position profit loss`, and `/alert on` or `/alert off` for one position or all of them. It connects out to Discord, so nothing on your computer is opened to the internet. To set it up:
 
 1. At [discord.com/developers/applications](https://discord.com/developers/applications), create an application. On its Bot page, turn off Public Bot, then Reset Token and copy the token.
 2. Under OAuth2, URL Generator, tick the `bot` and `applications.commands` scopes and no permissions, open the link and add the bot to your private server.
@@ -175,7 +181,8 @@ The first time, the slash commands can take a little while to appear in Discord.
 | `simple_options.finder` | Trade finder: ranks long-premium trades in one expiry for a price range you expect |
 | `simple_options.market` | Live chains, daily and hourly closes, and the perpetual's funding, long/short ratio and open interest from Bybit's public API (no key needed), and demo data |
 | `simple_options.deribit` | Open contracts per option and the DVOL volatility index from Deribit's public API (read only, no key), and demo data |
-| `simple_options.marketread` | The market read: volatility against past moves, skew, open contracts and max pain per expiry, and the perpetual's crowd |
+| `simple_options.marketread` | The market read: the price's recent moves against BTC's, volatility against past moves, skew, open contracts and max pain per expiry, and the perpetual's crowd |
+| `simple_options.outlook` | What a held position needs from the price: the levels that matter at expiry with the market's chances, and day by day to expiry; and a coin's positions on several dates together |
 | `simple_options.account` | Your open option positions, read from Bybit with a read-only key, and how each was opened |
 | `simple_options.gamma` | Optional gamma-trading analysis: break-even daily move, realized volatility from daily closes |
 | `simple_options.hedging` | Optional hedge simulator: delta-hedging a position with the perpetual along simulated or past hourly paths, after fees and funding |

@@ -24,7 +24,8 @@ const state = {
   finder: { open: true, expiry: null, result: null, key: null, error: null, running: false },
   // the market read: volatility, skew, open contracts and the perpetual, from /api/market-read
   read: { coin: null, data: null, error: null },
-  readOpen: null,        // which of its details is open: "vol", "skew", "oi", "crowd" or null
+  readOpen: null,        // which of its details is open: "price", "vol", "skew", "oi", "crowd" or null
+  outlookOpen: new Set(),  // the positions whose "what it needs" detail is open, by key
 };
 
 const $ = (id) => document.getElementById(id);
@@ -59,6 +60,8 @@ function moneyDecimals(ref) {
 }
 function money(n, ref, signed = false) {
   const text = num(Math.abs(n), moneyDecimals(ref ?? n));
+  // a result that rounds to nothing, such as a break-even's, carries no sign
+  if (!/[1-9]/.test(text)) n = 0;
   if (!signed) return (n < 0 ? "-" : "") + text;
   return (n > 0 ? "+" : n < 0 ? "-" : "") + text;
 }
@@ -343,7 +346,9 @@ function renderRead(exp) {
     type: "button", class: "read-chip", "aria-expanded": String(state.readOpen === key), "aria-controls": "read-detail",
     onclick: () => openRead(key),
   }, el("small", {}, label), el("span", { class: cls }, value));
+  const p = data.price;
   const chips = el("div", { class: "read-chips", role: "group", "aria-label": "Market read for this expiry" },
+    "price" in data ? chip("price", "Price", p ? `${pct(p.change_24h_pct)} in 24 hours` : "no reading") : null,
     chip("vol", "Volatility", r.vol_tag || "no reading", r.vol_tag ? `tag-${r.vol_tag}` : ""),
     chip("skew", "Skew", SKEW_WORDS[r.skew_tag] || "no reading"),
     chip("oi", "Open contracts", r.max_pain != null ? `max pain ${price(r.max_pain, exp.forward)}` : "none"),
@@ -359,7 +364,7 @@ function renderRead(exp) {
   const old = $("read-detail");
   const scrolled = old ? old.scrollTop : 0;
   if (state.readOpen) {
-    const detail = { vol: volDetail, skew: skewDetail, oi: oiDetail, crowd: crowdDetail }[state.readOpen](r, data, exp);
+    const detail = { price: priceDetail, vol: volDetail, skew: skewDetail, oi: oiDetail, crowd: crowdDetail }[state.readOpen](r, data, exp);
     parts.push(el("div", { class: "read-detail", id: "read-detail" }, ...detail));
   }
   box.replaceChildren(...parts);
@@ -380,6 +385,46 @@ function readTable(heads, rows, currentIndex = -1) {
 function expiryRows(data) {
   // the chain's dates, so the tables read like the tabs above them
   return (state.chain?.expiries || []).map((e) => [e, data.expiries.find((x) => x.code === e.code)]).filter(([, x]) => x);
+}
+
+function priceDetail(r, data) {
+  const p = data.price, b = data.benchmark;
+  const out = [];
+  if (!p) {
+    out.push(el("p", {}, data.price_problem || "The price could not be read."));
+  } else {
+    const ref = p.last;
+    out.push(el("p", {}, `${p.symbol} is at `, el("strong", {}, price(p.last, ref)), `, ${p.change_24h_pct >= 0 ? "up" : "down"} `,
+      el("strong", {}, pct(Math.abs(p.change_24h_pct), 1, false)), ` on 24 hours ago (low ${price(p.low_24h, ref)}, high ${price(p.high_24h, ref)}).`,
+      p.change_7d_pct != null ? ` Over the last 7 days: ${pct(p.change_7d_pct)}.` : ""));
+    if (p.low_30d != null) {
+      const place = p.place_30d == null ? "" : `: it sits ${Math.round(p.place_30d * 100)}% of the way up that range`
+        + (p.place_30d <= 0.15 ? ", near its low" : p.place_30d >= 0.85 ? ", near its high" : "");
+      out.push(el("p", {}, `Over the last 30 days it traded between ${price(p.low_30d, ref)} and ${price(p.high_30d, ref)}${place}.`));
+    }
+  }
+  if (b) {
+    const parts = [`${b.coin}, read here for the crypto market as a whole: `, el("strong", {}, pct(b.change_24h_pct)), " in 24 hours"];
+    if (b.change_7d_pct != null) parts.push(`, ${pct(b.change_7d_pct)} over 7 days`);
+    parts.push(".");
+    if (b.lead_7d_points != null) {
+      const lead = b.lead_7d_points;
+      parts.push(` Over those 7 days ${data.coin} did ${Math.abs(lead).toFixed(1)} percentage points ${lead >= 0 ? "better" : "worse"} than ${b.coin}.`);
+    }
+    out.push(el("p", {}, ...parts));
+    const v = b.vol_index;
+    if (v) {
+      const mood = v.percentile >= 80 ? "options across the market are priced for big moves"
+        : v.percentile <= 20 ? "options across the market are priced for calm" : "about middling";
+      out.push(el("p", {}, `Deribit's ${b.coin} volatility index (${v.name}) is `, el("strong", {}, v.value.toFixed(1)),
+        `, higher than on ${Math.round(v.percentile)}% of days in the past year: ${mood}.`));
+    }
+  } else if (data.benchmark_problem) {
+    out.push(el("p", { class: "read-note" }, data.benchmark_problem));
+  }
+  out.push(el("p", { class: "read-note" }, "Context, not a forecast. Moves over 7 and 30 days are from daily closes of the "
+    + "USDT perpetual; the last 24 hours are from its price now."));
+  return out;
 }
 
 function volDetail(r, data, exp) {
@@ -1595,7 +1640,7 @@ async function loadAccount() {
   clearTimeout(accountTimer);
   const seq = ++accountSeq;
   try {
-    const data = await api(`/api/account?fee_rate_pct=${encodeURIComponent(state.feeRate)}`);
+    const data = await api(`/api/account?fee_rate_pct=${encodeURIComponent(state.feeRate)}&outlook=true`);
     if (seq !== accountSeq) return;
     state.account = { data, error: null };
   } catch (e) {
@@ -1634,7 +1679,11 @@ function drawAccount() {
   if (data && !data.connected) out.push(notConnected(data));
   else if (data) {
     const legs = data.groups.flatMap((g) => g.legs);
-    if (legs.length) out.push(accountTotals(data.totals, legs), el("div", { class: "book-scroll" }, holdingsTable(data.groups)));
+    if (legs.length) {
+      out.push(accountTotals(data.totals, legs), el("div", { class: "book-scroll" }, holdingsTable(data.groups)));
+      // a server started before the outlook was added sends no books: show nothing in their place
+      for (const b of data.books || []) out.push(bookBlock(b));
+    }
     else out.push(el("p", { class: "sub" }, "No open option positions on Bybit."));
     out.push(...ordersBlock(data));
     out.push(keyLine(data));
@@ -1704,6 +1753,7 @@ function holdingsTable(groups) {
   for (const g of groups) {
     rows.push(groupRow(g, heads.length));
     for (const leg of g.legs) rows.push(legRow(leg, g));
+    rows.push(outlookRow(g, heads.length));
   }
   return el("table", { class: "holdings" }, el("thead", {}, headRow(heads)), el("tbody", {}, ...rows));
 }
@@ -1898,6 +1948,145 @@ function legRow(l, g) {
     el("td", { class: "num" }, iv),
     el("td", { class: "num" }, num(l.delta, 2)),
     el("td", { class: "num" }, money(l.theta, ref, true)));
+}
+
+/* ---------- what each position needs from the price ---------- */
+
+function chanceText(c) {
+  if (c == null) return "-";
+  const p = 100 * c;
+  return p > 0 && p < 1 ? "under 1%" : p > 99 && p < 100 ? "over 99%" : `${Math.round(p)}%`;
+}
+
+function pricesText(xs, ref) {
+  return xs.length ? xs.map((x) => price(x, ref)).join(" or ") : "-";
+}
+
+function toggleOutlook(key) {
+  if (state.outlookOpen.has(key)) state.outlookOpen.delete(key);
+  else state.outlookOpen.add(key);
+  renderAccount();
+}
+
+function outlookRow(g, span) {
+  // a server started before the outlook was added sends none: no row
+  if (!("outlook" in g) || !g.key) return null;
+  const o = g.outlook;
+  if (!o) {
+    return g.outlook_problem
+      ? el("tr", { class: "outlook" }, el("td", { colspan: String(span), class: "muted" }, `What it needs: ${g.outlook_problem}`))
+      : null;
+  }
+  const open = state.outlookOpen.has(g.key);
+  const toggle = el("button", { type: "button", class: "toggle", "aria-expanded": String(open),
+    onclick: () => toggleOutlook(g.key) }, open ? "Hide the details" : "What it needs, day by day");
+  return el("tr", { class: `outlook${isViewing(g) ? " viewing" : ""}` }, el("td", { colspan: String(span) },
+    el("p", { class: "outlook-line" }, ...outlookSummary(g, o), " ", toggle),
+    open ? outlookDetail(g, o) : null));
+}
+
+function outlookSummary(g, o) {
+  const ref = o.forward, coin = g.coin;
+  const when = shortDay(o.expiry);
+  const bes = o.levels.filter((l) => l.kind === "breakeven");
+  const out = [];
+  const odds = (c) => c == null ? "." : [": option prices put the chance at ", el("b", {}, chanceText(c)), "."];
+  if (bes.length === 1) {
+    const b = bes[0];
+    out.push(`To make money it needs ${coin} ${b.side} `, el("b", {}, price(b.price, ref)), ` on ${when} (${pct(b.move_pct)})`, odds(b.chance));
+  } else if (bes.length === 2 && bes[0].side !== bes[1].side) {
+    const [high, low] = bes;     // levels come highest price first
+    // a straddle makes money outside its break-evens, a butterfly between them
+    const outside = high.side === "above";
+    out.push(`To make money it needs ${coin} ${outside ? "below" : "between"} `, el("b", {}, price(low.price, ref)),
+      outside ? " or above " : " and ", el("b", {}, price(high.price, ref)), ` on ${when}`, odds(o.chance_of_profit));
+  } else if (bes.length) {
+    out.push(`It breaks even at ${pricesText(bes.map((b) => b.price), ref)} on ${when}`, odds(o.chance_of_profit));
+  } else {
+    out.push(`No price on ${when} gets back what you paid, after fees.`);
+  }
+  const last = o.decay[o.decay.length - 1];
+  out.push(` If ${coin} stays at ${price(o.forward, ref)}, the result goes from `,
+    el("b", { class: o.pnl_now >= 0 ? "pos" : "neg" }, money(o.pnl_now, ref, true)), " today to ",
+    el("b", { class: last.pnl_unchanged >= 0 ? "pos" : "neg" }, money(last.pnl_unchanged, ref, true)), " at expiry.");
+  return out;
+}
+
+function levelLabel(l, g) {
+  const other = l.side === "below" ? "above" : "below";
+  switch (l.kind) {
+    case "breakeven": return "Break-even";
+    case "today": return "The same result as today";
+    case "profit_alert": return `Your profit alert (+${num(g.alerts?.profit_pct ?? 0)}%)`;
+    case "most_gain": return `The most it can make, at or ${l.side} this`;
+    case "most_loss": return `At or ${other} this, all you paid is lost`;
+    default: return "";
+  }
+}
+
+function outlookDetail(g, o) {
+  const ref = o.forward, coin = g.coin;
+  const when = shortDay(o.expiry);
+  const parts = [];
+  parts.push(el("p", {}, el("b", {}, `Prices that matter on ${when}`), `, when the options expire (results after fees):`));
+  parts.push(readTable(["Price", "Change", "Result", "Chance, from option prices", ""],
+    o.levels.map((l) => [price(l.price, ref), pct(l.move_pct), money(l.pnl, ref, true),
+      l.chance == null ? null : `${chanceText(l.chance)} it ends ${l.side}`, levelLabel(l, g)])));
+  if (o.market_range.length) {
+    const q = (p) => o.market_range.find((x) => Math.abs(x.chance_below - p) < 1e-9)?.price;
+    parts.push(el("p", {}, `Where option prices put ${coin} on ${when}: a 10% chance below ${price(q(0.1), ref)}, `
+      + `25% below ${price(q(0.25), ref)}, the middle at ${price(q(0.5), ref)}, 75% below ${price(q(0.75), ref)} and `
+      + `90% below ${price(q(0.9), ref)}. That makes 80% likely between ${price(q(0.1), ref)} and ${price(q(0.9), ref)}.`));
+  }
+  parts.push(el("p", {}, el("b", {}, "As time passes. "),
+    `Time decay ${o.theta_now <= 0 ? "costs" : "earns"} about ${money(Math.abs(o.theta_now), ref)} a day at today's price`
+    + (o.theta_now <= 0 ? ", and usually more each day as expiry nears." : ".")));
+  parts.push(readTable(["Day", "Days left", "Break-even", "To keep today's result", `If ${coin} stays at ${price(o.forward, ref)}`],
+    o.decay.map((r) => [
+      r.at_expiry ? `${dateLabel(new Date(r.at))}, expiry` : dateLabel(new Date(r.at)),
+      r.at_expiry ? "0" : num(r.days_left, 1), pricesText(r.breakevens, ref), pricesText(r.hold, ref),
+      money(r.pnl_unchanged, ref, true)])));
+  parts.push(el("p", { class: "read-note" }, "Read from option prices today: what the market charges for each outcome, not a "
+    + "forecast. The chances come from the expiry's volatility skew. Before expiry, implied volatility is held at today's, "
+    + "each strike following today's skew as the price moves, and a result is what closing would bring after fees."));
+  return el("div", { class: "outlook-detail" }, ...parts);
+}
+
+function zoneText(z, ref) {
+  if (z.low == null && z.high == null) return "at any price";
+  if (z.low == null) return `below ${price(z.high, ref)}`;
+  if (z.high == null) return `above ${price(z.low, ref)}`;
+  return `between ${price(z.low, ref)} and ${price(z.high, ref)}`;
+}
+
+function bookRowLabel(r) {
+  switch (r.kind) {
+    case "quantile": return `${Math.round(r.chance_below * 100)}% chance it ends below`;
+    case "forward": return "Today's price";
+    case "edge": return "Break-even, all together";
+    case "worst": return "The worst, within the likely range";
+    default: return "";
+  }
+}
+
+function bookBlock(b) {
+  if (b.problem) return el("p", { class: "error" }, `All your ${b.coin} positions together: ${b.problem}`);
+  const ref = b.forward, when = shortDay(b.horizon);
+  const zones = b.zones.map((z) => zoneText(z, ref));
+  const ahead = !zones.length ? "behind at every price"
+    : `ahead only if ${b.coin} ends ${zones.length === 1 ? zones[0] : `${zones.slice(0, -1).join(", ")} or ${zones[zones.length - 1]}`}`;
+  const line = el("p", { class: "book-total" }, el("b", {}, `All your ${b.coin} positions together on ${when}`),
+    `, when the first of them expires, are ${ahead}`,
+    b.chance_ahead != null && zones.length ? [": option prices put the chance at ", el("b", {}, chanceText(b.chance_ahead)), "."] : ".",
+    b.worst_price != null ? [` The worst place to be is about ${price(b.worst_price, ref)}, at `,
+      el("b", { class: b.worst_pnl >= 0 ? "pos" : "neg" }, money(b.worst_pnl, ref, true)), "."] : "");
+  const table = readTable([`${b.coin} on ${when}`, "Change", ...b.keys, "Together", ""],
+    b.rows.map((r) => [price(r.price, ref), pct(r.move_pct), ...r.pnls.map((x) => money(x, ref, true)),
+      el("b", { class: r.total >= 0 ? "pos" : "neg" }, money(r.total, ref, true)), bookRowLabel(r)]));
+  const note = el("p", { class: "read-note" }, `Each position's result after fees. Options expiring after ${when} are valued then at `
+    + "today's implied volatility, following the skew, less the fees to close them. "
+    + (b.left_out.length ? `Left out, as they cannot be valued right now: ${b.left_out.join(", ")}.` : ""));
+  return el("div", { class: "book-all" }, line, el("div", { class: "book-scroll" }, table), note);
 }
 
 /* ---------- trade finder ---------- */

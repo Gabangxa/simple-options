@@ -48,7 +48,17 @@ from ..hedging import (
     whole_days_left,
 )
 from ..market import BybitSource, Chain, DemoSource
-from ..marketread import LOOKBACK_MAX, read_crowd, read_expiry, read_vol_index, realized_by_window
+from ..marketread import (
+    BENCHMARK,
+    LOOKBACK_MAX,
+    read_benchmark,
+    read_crowd,
+    read_expiry,
+    read_price,
+    read_vol_index,
+    realized_by_window,
+)
+from ..outlook import Book, Outlook, book_outlook, position_outlook
 from ..position import FeeSchedule, Leg, Position, PositionError
 from ..smile import Smile, VolRule
 from ..symbols import parse_symbol, year_fraction
@@ -310,19 +320,38 @@ def create_app(
     def market_read(coin: str):
         coin = coin.upper()
         no_perpetual = f"Bybit has no {coin} USDT perpetual"
-        # Four reads from two exchanges, each about a second when not cached: side by side, not in turn.
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        # The market as a whole, read through BTC; for BTC itself its own readings say it.
+        benchmark = None if coin == BENCHMARK else BENCHMARK
+        # Up to eight reads from two exchanges, each about a second when not cached: side by side, not in turn.
+        with ThreadPoolExecutor(max_workers=8) as pool:
             reads = [pool.submit(attempt, *a) for a in (
                 (lambda: source.history(coin, days=LOOKBACK_MAX + 1), "Bybit",
                  f"{no_perpetual}, so there are no past moves to compare with."),
                 (lambda: source.crowd(coin), "Bybit", f"{no_perpetual} to read."),
                 (lambda: deribit.open_interest(coin), deribit.name, f"Deribit lists no {coin} options."),
                 (lambda: deribit.vol_index(coin), deribit.name, f"Deribit has no volatility index for {coin}."),
+                (lambda: source.ticker(coin), "Bybit", f"{no_perpetual} to read its price from."),
             )]
+            if benchmark:
+                bench_reads = [pool.submit(attempt, *a) for a in (
+                    (lambda: source.ticker(benchmark), "Bybit", f"Bybit has no {benchmark} USDT perpetual."),
+                    (lambda: source.history(benchmark, days=LOOKBACK_MAX + 1), "Bybit",
+                     f"Bybit has no {benchmark} USDT perpetual."),
+                    (lambda: deribit.vol_index(benchmark), deribit.name,
+                     f"Deribit has no volatility index for {benchmark}."),
+                )]
             chain = load_chain(coin)
-        (past, history_problem), (crowd, crowd_problem), (held, positioning_problem), (index, index_problem) = (
-            r.result() for r in reads)
+        ((past, history_problem), (crowd, crowd_problem), (held, positioning_problem), (index, index_problem),
+         (ticker, price_problem)) = (r.result() for r in reads)
         closes = [c.close for c in past.closes] if past else None
+        bench, bench_problem = None, None
+        if benchmark:
+            (bench_ticker, bench_problem), (bench_past, _), (bench_index, _) = (r.result() for r in bench_reads)
+            if bench_ticker is not None:
+                # its 7-day move and volatility index are extra: the 24-hour move stands without them
+                bench = asdict(read_benchmark(
+                    bench_ticker, [c.close for c in bench_past.closes] if bench_past else None, closes,
+                    read_vol_index(bench_index) if bench_index else None))
         if positioning_problem:
             positioning_problem += " Open contracts shown are Bybit's alone."
         elif not held:
@@ -339,6 +368,10 @@ def create_app(
             "vol_index_problem": index_problem,
             "crowd": asdict(read_crowd(crowd)) if crowd else None,
             "crowd_problem": crowd_problem,
+            "price": asdict(read_price(ticker, closes)) if ticker else None,
+            "price_problem": price_problem,
+            "benchmark": bench,
+            "benchmark_problem": bench_problem,
             "positioning_problem": positioning_problem,
             "expiries": [asdict(read_expiry(e, chain.as_of, closes, held or [])) for e in chain.expiries],
         }
@@ -465,28 +498,37 @@ def create_app(
         })
         return leg
 
-    def held_group(legs: list[dict], chains: dict, fee_rate: float) -> dict:
-        """The options you hold in one coin and expiry, and whether the what-if tools can take them together."""
+    def held_group(legs: list[dict], chains: dict, fee_rate: float) -> tuple[dict, tuple[Position, float] | None]:
+        """The options you hold in one coin and expiry, and whether the what-if tools can take them together.
+
+        With the group comes the position they make, at your entry prices with its expiry's smile, and
+        its forward; None when the what-if tools cannot take it.
+        """
         if legs[0]["coin"] is None:
             # a symbol that could not be read sits alone, with the reason on its row
             return {"coin": None, "code": legs[0]["symbol"], "expiry": None, "days_to_expiry": None,
                     "entry_fees": 0.0, "legs": legs, "key": None, "cost": None, "pnl": None, "pnl_pct": None,
-                    "view": {"ok": False, "reason": legs[0]["reason"]}}
+                    "view": {"ok": False, "reason": legs[0]["reason"]}}, None
         first = parse_symbol(legs[0]["symbol"])
         chain = chains.get(first.base)
         view = {"ok": False, "reason": "Some of these options cannot be valued right now."}
+        built = None
         if isinstance(chain, Chain) and all(leg["priced"] for leg in legs):
             try:
                 as_legs = [LegIn(symbol=leg["symbol"], side=leg["side"], quantity=leg["size"],
                                  entry_price=leg["avg_price"]) for leg in legs]
-                position_from_legs(chain, as_legs, "market", fee_rate,
-                                   sum(leg["entry_fees"] or 0.0 for leg in legs))
+                position, forward, _ = position_from_legs(chain, as_legs, "market", fee_rate,
+                                                          sum(leg["entry_fees"] or 0.0 for leg in legs), VolRule.SKEW)
+                built = (position, forward)
                 view = {"ok": True, "reason": None}
             except HTTPException as exc:
                 view = {"ok": False, "reason": exc.detail}
             except ValidationError:
                 # held on Bybit, but beyond what the builder takes, such as more than 10,000 contracts
                 view = {"ok": False, "reason": "Too large for the what-if tools, which take up to 10,000 of each option."}
+            except ValueError as exc:
+                # after ValidationError, which is one too: Bybit's quotes for this expiry could not make a smile
+                view = {"ok": False, "reason": f"These options cannot be valued right now: {exc}"}
         priced = all(leg["priced"] for leg in legs)
         cost = sum(leg["paid"] for leg in legs) if priced else None
         pnl = sum(leg["pnl"] for leg in legs) if priced else None
@@ -501,7 +543,7 @@ def create_app(
             "entry_fees": sum(leg["entry_fees"] or 0.0 for leg in legs),
             "legs": sorted(legs, key=lambda leg: (leg["strike"], leg["type"])),
             "view": view,
-        }
+        }, built
 
     def order_out(order: OpenOrder, held: dict[str, HeldOption], chains: dict) -> dict:
         """One order waiting to fill: what it would do to what you hold, and the option's mark now."""
@@ -551,8 +593,54 @@ def create_app(
                                 o["type"] or "", o["side"], o["symbol"]))
         return out, None
 
+    def outlook_out(o: Outlook) -> dict:
+        out = asdict(o)
+        out["expiry"] = o.expiry.isoformat()
+        for row in out["decay"]:
+            row["at"] = row["at"].isoformat()
+        return out
+
+    def book_out(b: Book) -> dict:
+        out = asdict(b)
+        out["horizon"] = b.horizon.isoformat()
+        return out
+
+    def add_outlooks(groups: list[tuple[dict, tuple[Position, float] | None]], chains: dict) -> list[dict]:
+        """What each position needs from the price, in its group; and, per coin held in more than one
+        expiry, what all of it does together. Returns the books."""
+        by_coin: dict[str, list[tuple[str, Position, float]]] = {}
+        for g, built in groups:
+            g["outlook"], g["outlook_problem"] = None, None
+            if built is None:
+                g["outlook_problem"] = g["view"]["reason"] if g["key"] else None
+                continue
+            position, forward = built
+            levels = g.get("alerts")
+            target = None
+            if levels and levels["profit_on"] and g["cost"] and g["cost"] > 0:
+                target = g["cost"] * levels["profit_pct"] / 100.0
+            try:
+                g["outlook"] = outlook_out(position_outlook(position, forward, chains[g["coin"]].as_of, target))
+                by_coin.setdefault(g["coin"], []).append((g["key"], position, forward))
+            except (ValueError, ArithmeticError) as exc:
+                print(f"Outlook for {g['key']} could not be worked out: {exc!r}")
+                g["outlook_problem"] = f"Could not be worked out: {exc}"
+        books = []
+        for coin, parts in by_coin.items():
+            if len(parts) < 2:
+                continue
+            left_out = [g["key"] for g, built in groups if g["coin"] == coin and g["outlook"] is None]
+            try:
+                out = book_out(book_outlook(coin, parts, chains[coin].as_of))
+            except (ValueError, ArithmeticError) as exc:
+                print(f"Book for {coin} could not be worked out: {exc!r}")
+                out = {"coin": coin, "problem": f"Could not be worked out: {exc}"}
+            out["left_out"] = left_out
+            books.append(out)
+        return books
+
     @app.get("/api/account")
-    def held_positions(fee_rate_pct: float = Query(0.03, ge=0, le=1)):
+    def held_positions(fee_rate_pct: float = Query(0.03, ge=0, le=1), outlook: bool = Query(False)):
         if account is None:
             if account_problem:
                 return {"connected": False, "reason": "problem", "message": account_problem}
@@ -578,14 +666,17 @@ def create_app(
         except AccountError as exc:
             return {"connected": False, "reason": "problem", "message": str(exc)}
         orders, orders_problem = open_orders(held, chains)
-        out = [held_group(legs, chains, fee_rate) for _, legs in sorted(groups.items(), key=lambda kv: kv[0])]
+        built = [held_group(legs, chains, fee_rate) for _, legs in sorted(groups.items(), key=lambda kv: kv[0])]
+        out = [g for g, _ in built]
         for g in out:
             g["alerts"] = asdict(alerts.store.levels(g["key"])) if g["key"] else None
+        # what each position needs from the price, read from option prices; the panel asks, the alert checks do not
+        books = add_outlooks(built, chains) if outlook else None
         priced = [leg for legs in groups.values() for leg in legs if leg["priced"]]
         return {
             "connected": True, "source": account.name, "key": key_out(info), "alerts": alerts_status(),
             "as_of": datetime.now(timezone.utc).isoformat(), "fee_rate_pct": fee_rate_pct,
-            "groups": out, "orders": orders, "orders_problem": orders_problem,
+            "groups": out, "orders": orders, "orders_problem": orders_problem, "books": books,
             "totals": {
                 "paid": sum(leg["paid"] for leg in priced),
                 "value": sum(leg["value"] for leg in priced),
@@ -607,7 +698,7 @@ def create_app(
     def run_alert_check() -> dict:
         """One check of your positions against their alert levels, as the background app makes every few minutes."""
         notifier = need_notifier()
-        view = held_positions(fee_rate_pct=0.03)
+        view = held_positions(fee_rate_pct=0.03, outlook=False)
         if not view.get("connected"):
             return {"sent": [], "failed": [], "skipped": view.get("message") or "Your Bybit account is not connected."}
         result = check_positions(view["groups"], alerts.store, notifier.send)
