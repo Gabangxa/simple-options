@@ -5,14 +5,17 @@ import pytest
 
 from simple_options import OptionType, greeks, year_fraction
 from simple_options.deribit import DeribitError, DeribitSource, VenueInterest, parse_name
-from simple_options.market import BybitSource, PerpCrowd, Reading, build_chain
+from simple_options.market import BybitSource, PerpCrowd, PerpTicker, Reading, build_chain, parse_ticker
 from simple_options.marketread import (
     StrikeInterest,
+    change_pct,
     iv_at_delta,
     lookback_days,
     max_pain,
     read_crowd,
+    read_benchmark,
     read_expiry,
+    read_price,
     read_vol_index,
     skew_tag,
     vol_tag,
@@ -282,3 +285,56 @@ def test_deribit_volatility_index_is_the_last_year_of_daily_closes(fake_bybit):
     assert len(closes) == 365
     assert closes[-1] == 400 and closes[0] == 36      # oldest first
     assert "currency=BTC" in state["requests"][0] and "resolution=1D" in state["requests"][0]
+
+
+# ---- the price, and the market as a whole -------------------------------------
+
+def ticker(coin="HYPE", last=63.6, prev=66.0, high=66.8, low=62.2):
+    return PerpTicker(coin, f"{coin}USDT", "live", NOW, last, prev, high, low)
+
+
+def test_moves_are_read_over_whole_days_of_closes():
+    closes = [100.0, 90.0, 95.0, 99.0, 100.0, 101.0, 102.0, 108.0]
+    assert change_pct(closes, 7) == pytest.approx(8.0)
+    assert change_pct(closes, 1) == pytest.approx(100 * (108 / 102 - 1))
+    assert change_pct(closes[1:], 7) is None and change_pct(None, 7) is None
+
+
+def test_the_price_against_a_day_ago_and_its_last_30_closes():
+    closes = [60.0] * 40 + [58.0, 68.0] + [64.0] * 28      # the last 30 closes run from 58 to 68
+    r = read_price(ticker(last=63.0), closes)
+    assert r.change_24h_pct == pytest.approx(100 * (63 / 66 - 1))
+    assert (r.low_30d, r.high_30d) == (58.0, 68.0)
+    assert r.place_30d == pytest.approx(0.5)
+    assert r.change_7d_pct == pytest.approx(0.0)
+    # a price beyond the range widens it, so it sits at the edge rather than past it
+    assert read_price(ticker(last=70.0), closes).place_30d == 1.0
+    without = read_price(ticker(), None)
+    assert without.low_30d is None and without.place_30d is None and without.change_7d_pct is None
+
+
+def test_a_coin_is_read_against_btc_over_the_same_7_days():
+    btc_closes = [100.0] * 7 + [95.0]          # BTC fell 5%
+    coin_closes = [10.0] * 7 + [10.3]          # the coin rose 3%
+    index = read_vol_index([50.0, 60.0, 70.0, 80.0])
+    b = read_benchmark(ticker("BTC", 44_000.0, 45_000.0, 45_500.0, 43_800.0), btc_closes, coin_closes, index)
+    assert b.coin == "BTC" and b.change_7d_pct == pytest.approx(-5.0)
+    assert b.lead_7d_points == pytest.approx(8.0)
+    assert b.change_24h_pct == pytest.approx(100 * (44 / 45 - 1))
+    assert b.vol_index is index
+    assert read_benchmark(ticker("BTC"), None, coin_closes, None).lead_7d_points is None
+
+
+def test_bybits_ticker_is_read_and_a_missing_perpetual_is_a_missing_key():
+    body = {"retCode": 0, "time": 1766059200000, "result": {"list": [
+        {"symbol": "HYPEUSDT", "lastPrice": "63.6", "prevPrice24h": "66.2", "highPrice24h": "66.8", "lowPrice24h": "62.18"}]}}
+    t = parse_ticker(body, "HYPE", "live")
+    assert (t.symbol, t.last, t.prev_24h, t.high_24h, t.low_24h) == ("HYPEUSDT", 63.6, 66.2, 66.8, 62.18)
+    with pytest.raises(KeyError):
+        parse_ticker({**body, "result": {"list": []}}, "NOPE", "live")
+    # a row for some other symbol is not this perpetual's
+    with pytest.raises(KeyError):
+        parse_ticker(body, "SOL", "live")
+    broken = {**body, "result": {"list": [{"symbol": "HYPEUSDT", "lastPrice": "0"}]}}
+    with pytest.raises(RuntimeError):
+        parse_ticker(broken, "HYPE", "live")

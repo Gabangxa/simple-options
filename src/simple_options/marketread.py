@@ -21,6 +21,10 @@ forecast, and none of it changes a price or a result anywhere else in the app.
   holders the least.
 * **The crowd on the perpetual.** Funding, the share of accounts net long,
   and open interest, over a week.
+* **The price.** The perpetual's move over 24 hours and 7 days, where it sits
+  in its range of the last 30 days, and, for coins other than BTC, the same
+  for BTC with Deribit's BTC volatility index: how the market as a whole is
+  moving and how much movement it is pricing.
 """
 
 from __future__ import annotations
@@ -32,7 +36,7 @@ from typing import Sequence
 from .black76 import OptionType
 from .deribit import VenueInterest
 from .gamma import realized_vol
-from .market import CROWD_DAYS, Expiry, PerpCrowd, Reading
+from .market import CROWD_DAYS, Expiry, PerpCrowd, PerpTicker, Reading
 from .smile import Smile
 
 # IV from 10% below realized to 20% above it reads as usual: implied tends to sit a little above what follows.
@@ -43,6 +47,10 @@ SKEW_BALANCED_POINTS = 1.0
 LOOKBACK_MIN, LOOKBACK_MAX = 7, 90
 # The windows shown for the coin as a whole.
 REALIZED_WINDOWS = (7, 30, 90)
+# The price's range is read over this many daily closes, and its move over this many days.
+RANGE_DAYS, MOVE_DAYS = 30, 7
+# The coin the rest of the crypto market is read against.
+BENCHMARK = "BTC"
 
 
 @dataclass
@@ -106,6 +114,61 @@ class CrowdRead:
     long_share_before: float | None        # a week earlier
     open_interest: float | None            # in coins, today
     open_interest_before: float | None     # a week earlier
+
+
+@dataclass
+class PriceRead:
+    symbol: str
+    last: float
+    change_24h_pct: float
+    high_24h: float
+    low_24h: float
+    change_7d_pct: float | None     # over the last 7 completed days
+    low_30d: float | None           # over the last 30 daily closes and the price now
+    high_30d: float | None
+    place_30d: float | None         # where the price now sits between them: 0 at the low, 1 at the high
+
+
+@dataclass
+class BenchmarkRead:
+    coin: str
+    last: float
+    change_24h_pct: float
+    change_7d_pct: float | None
+    lead_7d_points: float | None    # the coin's 7-day move less the benchmark's, in percentage points
+    vol_index: VolIndexRead | None
+
+
+def change_pct(closes: Sequence[float] | None, days: int) -> float | None:
+    """The move over the last ``days`` completed daily closes, in percent; None without enough of them."""
+    if not closes or len(closes) <= days or closes[-1 - days] <= 0:
+        return None
+    return 100.0 * (closes[-1] / closes[-1 - days] - 1)
+
+
+def read_price(ticker: PerpTicker, closes: Sequence[float] | None) -> PriceRead:
+    """The perpetual's price now, against 24 hours ago and its last 30 daily closes (oldest first)."""
+    low = high = place = None
+    if closes:
+        window = [*closes[-RANGE_DAYS:], ticker.last]
+        low, high = min(window), max(window)
+        place = (ticker.last - low) / (high - low) if high > low else None
+    return PriceRead(
+        symbol=ticker.symbol, last=ticker.last, change_24h_pct=100.0 * (ticker.last / ticker.prev_24h - 1),
+        high_24h=ticker.high_24h, low_24h=ticker.low_24h, change_7d_pct=change_pct(closes, MOVE_DAYS),
+        low_30d=low, high_30d=high, place_30d=place,
+    )
+
+
+def read_benchmark(ticker: PerpTicker, closes: Sequence[float] | None, coin_closes: Sequence[float] | None,
+                   vol_index: VolIndexRead | None) -> BenchmarkRead:
+    """The benchmark coin's moves, and the read coin's 7-day move against it."""
+    mine, theirs = change_pct(coin_closes, MOVE_DAYS), change_pct(closes, MOVE_DAYS)
+    return BenchmarkRead(
+        coin=ticker.coin, last=ticker.last, change_24h_pct=100.0 * (ticker.last / ticker.prev_24h - 1),
+        change_7d_pct=theirs, lead_7d_points=mine - theirs if mine is not None and theirs is not None else None,
+        vol_index=vol_index,
+    )
 
 
 def iv_at_delta(points: Sequence[tuple[float, float]], target: float) -> float | None:

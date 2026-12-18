@@ -159,6 +159,19 @@ class PerpCrowd:
     open_interest: list[Reading]   # daily: the perpetual's open contracts, in coins
 
 
+@dataclass(frozen=True)
+class PerpTicker:
+    """The coin's USDT perpetual now and over the last 24 hours: context for the market read."""
+    coin: str
+    symbol: str
+    source: str              # "live" or "demo"
+    as_of: datetime
+    last: float
+    prev_24h: float          # the price 24 hours ago
+    high_24h: float
+    low_24h: float
+
+
 def perpetual_symbol(coin: str) -> str:
     return f"{coin}USDT"
 
@@ -252,6 +265,23 @@ def parse_readings(body: dict, value_key: str, time_key: str) -> list[Reading]:
     if any(not math.isfinite(r.value) for r in readings):
         raise RuntimeError(f"Bybit sent a {value_key} that is not a number")
     return sorted(readings, key=lambda r: r.at)
+
+
+def parse_ticker(body: dict, coin: str, source: str) -> PerpTicker:
+    """The perpetual's row of a Bybit linear tickers body. KeyError if Bybit lists no such perpetual."""
+    rows = (body.get("result") or {}).get("list")
+    symbol = perpetual_symbol(coin)
+    if isinstance(rows, list) and not any(isinstance(r, dict) and r.get("symbol") == symbol for r in rows):
+        raise KeyError(f"No USDT perpetual for {coin}")
+    try:
+        row = next(r for r in rows if r.get("symbol") == symbol)
+        values = [float(row[k]) for k in ("lastPrice", "prevPrice24h", "highPrice24h", "lowPrice24h")]
+        as_of = from_millis(body["time"])
+    except (KeyError, TypeError, ValueError, StopIteration) as exc:
+        raise RuntimeError(f"Bybit's ticker for {perpetual_symbol(coin)} was not in the expected shape ({exc!r})") from exc
+    if not all(math.isfinite(v) and v > 0 for v in values):
+        raise RuntimeError(f"Bybit sent a {perpetual_symbol(coin)} price that is not a positive number")
+    return PerpTicker(coin, perpetual_symbol(coin), source, as_of, *values)
 
 
 def parse_daily_klines(body: dict) -> list[DailyClose]:
@@ -394,6 +424,11 @@ class BybitSource:
             )
         # Funding settles at most hourly and the other two are daily, so the candles' lifetime fits.
         return self._cached(f"crowd:{coin}", load, ttl=HISTORY_CACHE_SECONDS)
+
+    def ticker(self, coin: str) -> PerpTicker:
+        """The coin's USDT perpetual: its last price, and its price, high and low over 24 hours."""
+        return self._cached(f"ticker:{coin}", lambda: parse_ticker(self._perpetual(coin, "/v5/market/tickers", {}),
+                                                                    coin, "live"))
 
     def history(self, coin: str, days: int = 31) -> PriceHistory:
         """The last ``days`` completed daily closes of the coin's USDT perpetual, oldest first.
@@ -579,6 +614,16 @@ class DemoSource:
                                                                DEMO_OPEN_INTEREST_USD / spot),
                         })
         return build_chain(coin, "demo", rows, {}, now)
+
+    def ticker(self, coin: str) -> PerpTicker:
+        """The demo perpetual: the chain's spot now, and the demo's hourly path for the 24 hours before."""
+        if coin not in _DEMO_MARKETS:
+            raise KeyError(f"No demo market for {coin}")
+        now = self._now()
+        last = _DEMO_MARKETS[coin][0] * (1 + 0.004 * math.sin(now.timestamp() / 300.0))
+        day = _demo_walk(coin, 25, DAYS_PER_YEAR * 24, seed=f"{coin}-hourly")    # newest first, as hourly_history
+        return PerpTicker(coin, perpetual_symbol(coin), "demo", now, last, day[-1],
+                          max(*day, last), min(*day, last))
 
     def history(self, coin: str, days: int = 31) -> PriceHistory:
         """Synthetic completed daily closes, oldest first, ending yesterday (UTC).
